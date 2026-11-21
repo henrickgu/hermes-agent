@@ -1213,7 +1213,18 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       stopScroll()
       loadSettledRef.current = true
       liveScrollStateRef.current = threadScrollStateFromMetrics(el)
-      restoreFromBottomRef.current = el.scrollHeight - el.scrollTop
+
+      // A takeover is NOT a pending prepend. `restoreFromBottomRef` means "the
+      // next taller commit must keep this distance from the bottom" — written
+      // here it had no prepend to wait for and no consumer to clear it, so it
+      // outlived the load it belonged to: every later commit (a streamed row,
+      // a budget step, a page) re-applied `scrollTop = scrollHeight - fromBottom`
+      // and moved the reader who had just taken over, and `restorePending`
+      // stayed set — which is one of the gates that switches automatic
+      // "show earlier" off for the rest of the session. The reader owns the
+      // viewport from here; the settle loop's own park (a clamped offset still
+      // waiting for content) stays where it is, consumed by the grow effect.
+      restoreFromBottomRef.current = null
     }
 
     cancelRestoreRef.current = target.kind === 'offset' ? cancelRestore : () => resizeObserver.disconnect()
