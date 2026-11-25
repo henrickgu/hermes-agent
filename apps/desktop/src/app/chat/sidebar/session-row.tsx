@@ -6,6 +6,7 @@ import type * as React from 'react'
 import { PrTag } from '@/app/chat/pr-tag'
 import { ProfileTag } from '@/app/chat/profile-tag'
 import { startSessionDrag } from '@/app/chat/session-drag'
+import { warmTranscriptTail } from '@/app/chat/transcript-tail-warm'
 import { PlatformAvatar } from '@/app/messaging/platform-icon'
 import { openSession } from '@/app/open-session'
 import { formatMessageTimestamp } from '@/components/assistant-ui/thread/timestamp'
@@ -422,8 +423,13 @@ function SidebarSessionRowImpl({
           dragHandleProps?.onPointerDown?.(event)
         }}
         // Cross-profile hover pre-warms that backend; the dwell starts on a real
-        // pointermove, not on enter — see useProfilePrewarm (#100548).
-        onPointerEnter={startPrewarm}
+        // pointermove, not on enter — see useProfilePrewarm (#100548). The same
+        // hover also pulls this row's transcript tail into the local cache, so
+        // the click lands on a conversation that is already painted.
+        onPointerEnter={() => {
+          startPrewarm()
+          warmTranscriptTail(session)
+        }}
         onPointerLeave={cancelPrewarm}
         onPointerMove={notePointerMove}
         ref={ref}

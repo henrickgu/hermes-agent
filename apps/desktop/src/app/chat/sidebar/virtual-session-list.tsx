@@ -5,9 +5,10 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import type * as React from 'react'
 import { type FC, useEffect, useRef } from 'react'
 
+import { warmTranscriptTailById } from '@/app/chat/transcript-tail-warm'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { type SidebarListRow } from '@/lib/session-date-groups'
+import type { SidebarListRow } from '@/lib/session-date-groups'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { sessionPinId } from '@/store/session'
@@ -191,6 +192,47 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       </div>
     )
   })
+
+  // Background warm-up for the rows on screen: a click on any of them lands
+  // on a conversation whose tail is already local. Idle-only, one request at
+  // a time (see transcript-tail-warm), so it never competes with a real read.
+  const visibleSessionKey = virtualItems
+    .map(item => {
+      const row = listRows[item.index]
+
+      return row && row.kind === 'session' ? row.entry.session.id : ''
+    })
+    .filter(Boolean)
+    .join('|')
+
+  useEffect(() => {
+    if (!visibleSessionKey) {
+      return
+    }
+
+    const ids = visibleSessionKey.split('|').filter(Boolean)
+
+    const run = () => {
+      for (const id of ids) {
+        warmTranscriptTailById(id)
+      }
+    }
+
+    const idleWindow = window as Window & {
+      cancelIdleCallback?: (handle: number) => void
+      requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
+    }
+
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const handle = idleWindow.requestIdleCallback(run, { timeout: 2000 })
+
+      return () => idleWindow.cancelIdleCallback?.(handle)
+    }
+
+    const handle = window.setTimeout(run, 800)
+
+    return () => window.clearTimeout(handle)
+  }, [visibleSessionKey])
 
   // When sortable, the caller wraps this in a ReorderableList that owns the
   // DndContext + SortableContext (keyed on the same ids); the virtualized rows

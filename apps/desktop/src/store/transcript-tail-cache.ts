@@ -34,8 +34,14 @@ const PREFIX = 'hermes.transcript-tail.v2:'
 const LEGACY_ROOT = 'hermes.transcript-tail.v1'
 const INDEX_KEY = 'hermes.transcript-tail.v2-index'
 const TAIL_MESSAGES = 40
-const MAX_ENTRY_BYTES = 256 * 1024
-const MAX_ENTRIES = 50
+// Budget per entry. The paint only needs the shape of the conversation — the
+// REST page replaces it tens of ms later — so a wide-but-shallow cache (many
+// chats, fewer messages each) beats a deep one that covers a handful. 64 KB
+// holds a normal 40-message tail; a tool-heavy one falls back to a shorter
+// slice instead of costing the whole entry.
+const MAX_ENTRY_BYTES = 64 * 1024
+const FALLBACK_TAILS = [16, 8]
+const MAX_ENTRIES = 120
 
 /** Owning scope of an entry — same shape the REST layer threads through
  *  `getLatestSessionMessages(id, scope)` and the in-memory twin stores in
@@ -160,6 +166,25 @@ function touchIndex(store: Storage, suffix: string): void {
   writeIndex(store, ids)
 }
 
+/** Drop the `count` coldest entries (the index head). Quota recovery: one
+ *  oversized write must not cost every other chat its instant paint. */
+function evictOldestEntries(store: Storage, count: number): void {
+  const ids = readIndex(store)
+  const doomed = ids.slice(0, Math.max(1, count))
+
+  for (const id of doomed) {
+    try {
+      store.removeItem(PREFIX + id)
+    } catch {
+      // best effort
+    }
+  }
+
+  if (doomed.length > 0) {
+    writeIndex(store, ids.slice(doomed.length))
+  }
+}
+
 /** Persist the tail of a session's transcript. No-op on empty/oversized.
  *  Pass the session's owning scope ({connectionId, profile}, or just the
  *  profile name) so the entry can only ever be read against that backend. */
@@ -177,28 +202,26 @@ export function saveTranscriptTail(
 
   const entry: CacheEntry = { messages: messages.slice(-TAIL_MESSAGES), savedAt: Date.now() }
 
-  let serialized: string
+  // Shrink rather than drop: a session dominated by a few huge tool results
+  // still caches its recent turns, so the next open has something to paint.
+  let serialized: string | null = null
 
-  try {
-    serialized = JSON.stringify(entry)
-  } catch {
-    return // non-serializable parts (live handles) — skip, never throw
+  for (const tail of [TAIL_MESSAGES, ...FALLBACK_TAILS]) {
+    try {
+      serialized = JSON.stringify({ messages: entry.messages.slice(-tail), savedAt: entry.savedAt })
+    } catch {
+      return // non-serializable parts (live handles) — skip, never throw
+    }
+
+    if (serialized.length <= MAX_ENTRY_BYTES) {
+      break
+    }
+
+    serialized = null
   }
 
-  if (serialized.length > MAX_ENTRY_BYTES) {
-    // Retry with a shorter tail before giving up; a session dominated by a
-    // few huge tool results still caches its recent turns.
-    const shorter: CacheEntry = { messages: messages.slice(-8), savedAt: entry.savedAt }
-
-    try {
-      serialized = JSON.stringify(shorter)
-    } catch {
-      return
-    }
-
-    if (serialized.length > MAX_ENTRY_BYTES) {
-      return
-    }
+  if (!serialized) {
+    return
   }
 
   const suffix = entrySuffix(id, scope)
@@ -207,13 +230,21 @@ export function saveTranscriptTail(
     store.setItem(PREFIX + suffix, serialized)
     touchIndex(store, suffix)
   } catch {
-    // Quota exceeded — evict everything and retry once (small cache >> stale cache).
+    // Quota exceeded. Drop the coldest quarter and retry once: clearing every
+    // entry would cost every other chat its instant paint to save this one.
     try {
-      clearTranscriptTails()
+      evictOldestEntries(store, Math.ceil(MAX_ENTRIES / 4))
       store.setItem(PREFIX + suffix, serialized)
       touchIndex(store, suffix)
     } catch {
-      // Storage genuinely unavailable; instant paint just won't happen.
+      // Still no room — last resort is the old clear-everything behaviour.
+      try {
+        clearTranscriptTails()
+        store.setItem(PREFIX + suffix, serialized)
+        touchIndex(store, suffix)
+      } catch {
+        // Storage genuinely unavailable; instant paint just won't happen.
+      }
     }
   }
 }

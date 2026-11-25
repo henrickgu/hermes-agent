@@ -44,14 +44,14 @@ describe('transcript tail cache', () => {
   })
 
   it('falls back to a shorter tail rather than caching an oversized entry', () => {
-    // ~40 x 30KB ≈ 1.2MB > 256KB cap; 8 x 30KB ≈ 240KB fits.
-    const heavy = Array.from({ length: 40 }, (_, index) => msg(`h${index}`, 30_000))
+    // ~40 x 3KB ≈ 120KB > 64KB cap; 16 x 3KB ≈ 48KB fits.
+    const heavy = Array.from({ length: 40 }, (_, index) => msg(`h${index}`, 3_000))
     saveTranscriptTail('sess-heavy', heavy)
 
     const loaded = loadTranscriptTail('sess-heavy')
 
-    expect(loaded).toHaveLength(8)
-    expect(loaded?.[7].id).toBe('h39')
+    expect(loaded).toHaveLength(16)
+    expect(loaded?.[15].id).toBe('h39')
   })
 
   it('ignores empty saves and blank ids', () => {
@@ -82,15 +82,15 @@ describe('transcript tail cache', () => {
   })
 
   it('LRU-evicts the oldest sessions past the entry cap', () => {
-    for (let index = 0; index < 55; index += 1) {
+    for (let index = 0; index < 125; index += 1) {
       saveTranscriptTail(`sess-${index}`, [msg(`m${index}`)])
     }
 
-    // 50-entry cap: the first five saved are evicted, the newest survive.
+    // 120-entry cap: the first five saved are evicted, the newest survive.
     expect(loadTranscriptTail('sess-0')).toBeNull()
     expect(loadTranscriptTail('sess-4')).toBeNull()
     expect(loadTranscriptTail('sess-5')).not.toBeNull()
-    expect(loadTranscriptTail('sess-54')).not.toBeNull()
+    expect(loadTranscriptTail('sess-124')).not.toBeNull()
   })
 
   it('repairs a poisoned persisted tail carrying a duplicate toolCallId (#87857)', () => {

@@ -90,6 +90,7 @@ import {
   mergeOlderTranscriptPage,
   transcriptBackfillAvailable
 } from './transcript-backfill'
+import { useTranscriptTailPersist } from './transcript-tail-persist'
 import { advanceSessionTranscriptWindow, type SessionWindowMemo } from './transcript-window'
 import { useChatBarState } from './use-chat-bar-state'
 import { useTranscriptRetention } from './use-transcript-retention'
@@ -652,6 +653,10 @@ const ChatViewContent = memo(function ChatViewContent({
   // Paint-first: the stored transcript goes up as soon as the route lands,
   // independent of the attach (`session.resume`) — see the module comment.
   useRouteTranscriptPaint({ enabled: isPrimary, routedSessionId, transcriptEmpty: messagesEmpty })
+
+  // Keep the durable tail cache current for the conversation on screen, so a
+  // restart or a re-open paints it instead of waiting on the backend.
+  useTranscriptTailPersist()
 
   // The URL points at a session the store hasn't loaded yet (sidebar / cmd-K /
   // direct nav). Derived in render so the swap reads instantly: the same frame
