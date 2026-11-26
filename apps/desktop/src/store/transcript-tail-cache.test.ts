@@ -54,6 +54,21 @@ describe('transcript tail cache', () => {
     expect(loaded?.[15].id).toBe('h39')
   })
 
+  it('trims a row that is too big on its own instead of losing the entry', () => {
+    // A single tool row can carry a whole file / skill dump. Losing the entry
+    // is what made the busiest conversations the slowest to open.
+    saveTranscriptTail('sess-huge', [msg('huge', 300_000)])
+
+    const loaded = loadTranscriptTail('sess-huge')
+
+    expect(loaded).toHaveLength(1)
+
+    const text = (loaded?.[0].parts[0] as { text?: string }).text ?? ''
+
+    expect(text.length).toBeGreaterThan(0)
+    expect(text.length).toBeLessThan(3_000)
+  })
+
   it('ignores empty saves and blank ids', () => {
     saveTranscriptTail('', [msg('1')])
     saveTranscriptTail('sess-empty', [])

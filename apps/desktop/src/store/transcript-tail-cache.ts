@@ -40,7 +40,14 @@ const TAIL_MESSAGES = 40
 // holds a normal 40-message tail; a tool-heavy one falls back to a shorter
 // slice instead of costing the whole entry.
 const MAX_ENTRY_BYTES = 64 * 1024
-const FALLBACK_TAILS = [16, 8]
+const FALLBACK_TAILS = [16, 8, 4]
+// Last resort: a session whose rows are individually huge (a few tool results
+// carrying a whole file or a 100 KB skill dump). Trimming the bodies keeps the
+// conversation paintable instead of losing the entry entirely; the REST page
+// replaces this display-only copy moments later.
+const SLIM_TAILS = [8, 4]
+const SLIM_TEXT_CHARS = 2_000
+const SLIM_RESULT_CHARS = 300
 const MAX_ENTRIES = 120
 
 /** Owning scope of an entry — same shape the REST layer threads through
@@ -185,6 +192,29 @@ function evictOldestEntries(store: Storage, count: number): void {
   }
 }
 
+/** Trim the bodies that make a row huge (text and tool results) so an entry
+ *  still fits. Ids, roles and part types are untouched: the row renders with
+ *  its real shape and the REST page replaces the text right after. */
+function slimMessages(messages: ChatMessage[], tail: number): ChatMessage[] {
+  return messages.slice(-tail).map(message => ({
+    ...message,
+    parts: message.parts.map(part => {
+      const source = part as unknown as Record<string, unknown>
+      const next: Record<string, unknown> = { ...source }
+
+      if (typeof next.text === 'string' && next.text.length > SLIM_TEXT_CHARS) {
+        next.text = `${next.text.slice(0, SLIM_TEXT_CHARS)}…`
+      }
+
+      if (typeof next.result === 'string' && next.result.length > SLIM_RESULT_CHARS) {
+        next.result = `${next.result.slice(0, SLIM_RESULT_CHARS)}…`
+      }
+
+      return next as unknown as ChatMessage['parts'][number]
+    })
+  }))
+}
+
 /** Persist the tail of a session's transcript. No-op on empty/oversized.
  *  Pass the session's owning scope ({connectionId, profile}, or just the
  *  profile name) so the entry can only ever be read against that backend. */
@@ -218,6 +248,22 @@ export function saveTranscriptTail(
     }
 
     serialized = null
+  }
+
+  if (!serialized) {
+    for (const tail of SLIM_TAILS) {
+      try {
+        serialized = JSON.stringify({ messages: slimMessages(messages, tail), savedAt: entry.savedAt })
+      } catch {
+        return
+      }
+
+      if (serialized.length <= MAX_ENTRY_BYTES) {
+        break
+      }
+
+      serialized = null
+    }
   }
 
   if (!serialized) {
