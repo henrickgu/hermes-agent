@@ -907,6 +907,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
    *  the whole load (cache paint → first content re-arm) so no later pass
    *  restores a stale pixel offset over that decision. */
   const forcedBottomKeyRef = useRef<string | null>(null)
+  /** True once the user scrolled/clicked the thread after a switch. While it
+   *  is false the transcript stays pinned to the bottom, through the cache
+   *  paint, the page replacement and any budget growth. */
+  const userTookOverRef = useRef(false)
 
   // eslint-disable-next-line no-restricted-syntax -- DOM-event cache (scroll/ResizeObserver callbacks), not an atom mirror
   useEffect(() => {
@@ -935,6 +939,15 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
 
     const onResize = () => {
+      // A page replacing the cached tail, or a budget step prepending turns,
+      // changes the height under a viewport that never moved: keeping the
+      // pixel offset lands the reader mid-history. While the load still owns
+      // the position (no user input since the switch) the bottom is the
+      // target that was asked for, so re-pin it here.
+      if (!userTookOverRef.current && forcedBottomKeyRef.current === sessionKey && !el.hasAttribute('data-editing')) {
+        el.scrollTop = el.scrollHeight
+      }
+
       const nextResizeMetrics = resizeMetrics()
 
       // Same transcript-only metric as the restore loop: a composer-only resize
@@ -1085,6 +1098,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // same session had saved on an earlier visit. Cleared on the next switch.
     if (sessionSwitched) {
       forcedBottomKeyRef.current = sessionKey ?? null
+      userTookOverRef.current = false
     }
 
     const remembered =
@@ -1215,6 +1229,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
 
     const cancelRestore = () => {
+      userTookOverRef.current = true
       applyRestoreRef.current = null
       resizeObserver.disconnect()
       cancelAnimationFrame(rafId)
@@ -1245,6 +1260,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     cancelRestoreRef.current = target.kind === 'offset' ? cancelRestore : () => resizeObserver.disconnect()
 
     const onWheel = (event: WheelEvent) => {
+      userTookOverRef.current = true
       resizeObserver.disconnect()
 
       // A wheel/trackpad scroll-up is explicit reading intent. Break the
