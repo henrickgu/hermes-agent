@@ -1075,7 +1075,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       return record
     }
 
-    const remembered = sessionKey ? getThreadScrollPosition(sessionKey, storageKey) : undefined
+    // Opening a conversation lands on its LATEST message — the behaviour
+    // ChatGPT, Claude and Codex share, and the one that matches "click a chat,
+    // read its answer". A pixel offset saved on an earlier visit is NOT
+    // restored across a switch: it was measured against a different transcript
+    // (the provisional cache paints ~40 rows, the REST page then brings 120),
+    // so replaying it parked the view on an unrelated older message. The
+    // position is still kept while the SAME session stays on screen.
+    const remembered = !sessionSwitched && sessionKey ? getThreadScrollPosition(sessionKey, storageKey) : undefined
     let target = remembered ?? THREAD_SCROLL_BOTTOM
 
     // The previous session's parting state must not leak into this one: from
