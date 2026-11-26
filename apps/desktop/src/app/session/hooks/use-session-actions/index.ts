@@ -1329,8 +1329,10 @@ export function useSessionActions({
       // view gate that used to hide it is retired (see WARM_TRANSCRIPT_VIEW_GATE), and holding
       // the paint until after `resolveStoredSession` commits an empty frame first — the loader
       // flash on a switch. The refresh below replaces whatever turns out stale.
-      if (warmAtEntry && !foregroundIsTarget && listedStored) {
-        setMessages(warmAtEntry.state.messages)
+      const warmPaint = warmAtEntry && !foregroundIsTarget && listedStored ? warmAtEntry.state.messages : null
+
+      if (warmPaint) {
+        setMessages(warmPaint)
       }
 
       const storedForProfile = await resolveStoredSession(storedSessionId, ownerRoute)
@@ -1924,7 +1926,14 @@ export function useSessionActions({
       // session's transcript would leak into this cold resume ("switching
       // sessions shows the same messages"). Clear it so the loader/prefetch
       // paints fresh; guarded so the normal cold path (already cleared) no-ops.
-      if (!resumedSameSelectedSession && $messages.get().length > 0 && $messages.get() !== provisional.messages) {
+      //
+      // The warm paint is ALSO this session's own transcript (it was painted
+      // for this route a few lines above) — clearing it unmounted every row and
+      // remounted them from the REST page, the flash a just-viewed chat showed
+      // on re-open. Only a transcript that is neither paint may be dropped.
+      const paintedForThisRoute = $messages.get() === provisional.messages || $messages.get() === warmPaint
+
+      if (!resumedSameSelectedSession && $messages.get().length > 0 && !paintedForThisRoute) {
         setMessages([])
       }
 
