@@ -1,6 +1,6 @@
 import { compactNumber } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { memo } from 'react'
+import { memo, useEffect } from 'react'
 import type * as React from 'react'
 
 import { PrTag } from '@/app/chat/pr-tag'
@@ -152,6 +152,17 @@ function SidebarSessionRowImpl({
   const r = t.sidebar.row
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
   const title = sessionTitle(session)
+
+  // Every layout mounts rows through this component — date groups, project
+  // panels, the virtualized list — but only the virtualized one ran the
+  // background warm-up, so a grouped sidebar left every conversation cold and
+  // a click on one that had just answered elsewhere paid the whole round trip.
+  // Warming on mount covers all of them; the queue is serialized and skips
+  // anything already cached or on screen.
+  useEffect(() => {
+    warmTranscriptTail(session)
+  }, [session])
+
   const density = useStore($sessionListDensity)
   const fmt = t.sidebar
 
