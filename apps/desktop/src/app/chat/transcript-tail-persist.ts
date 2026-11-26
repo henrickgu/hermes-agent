@@ -24,7 +24,10 @@ import { saveTranscriptTail } from '@/store/transcript-tail-cache'
 const SAVE_DEBOUNCE_MS = 2500
 
 function persist(storedSessionId: string): void {
-  const messages = $messages.get()
+  // Settled rows only: the streaming placeholder carries an id the stored
+  // transcript will never repeat, and one such row was enough to make the open
+  // replace the whole painted tail (the flash on a chat that had just answered).
+  const messages = $messages.get().filter(message => !message.pending)
 
   if (!storedSessionId || messages.length === 0) {
     return

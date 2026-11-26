@@ -1952,7 +1952,18 @@ export function useSessionActions({
 
         const pageIds = new Set(toChatMessages(page.messages).map(message => message.id))
 
-        return current.every(message => pageIds.has(message.id)) ? current : []
+        // A paint that covers most of the page is the same transcript one
+        // beat behind — a row the live turn produced whose durable id differs
+        // from the optimistic one. Grafting keeps every row mounted; treating
+        // it as "different" unmounted the whole transcript and remounted it,
+        // which is the flash the open showed on a chat that had just answered.
+        if (current.length === 0) {
+          return []
+        }
+
+        const matched = current.reduce((count, message) => (pageIds.has(message.id) ? count + 1 : count), 0)
+
+        return matched / current.length >= 0.8 ? current : []
       }
 
       // A history load is not a live turn. Do not mark the incoming session
