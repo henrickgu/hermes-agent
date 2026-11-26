@@ -1972,7 +1972,12 @@ export function useSessionActions({
 
         const matched = current.reduce((count, message) => (pageIds.has(message.id) ? count + 1 : count), 0)
 
-        return matched / current.length >= 0.8 ? current : []
+        // Measured on a real open: 40 painted rows, the page matched 28 of them
+        // (70%) — under the old 80% bar that meant "different transcript", so
+        // every row was unmounted and remounted 700 ms after the paint: the
+        // flash, and the scroll park that followed it. Half the rows is
+        // already the same conversation one beat behind.
+        return matched / current.length >= 0.5 ? current : []
       }
 
       // A history load is not a live turn. Do not mark the incoming session
