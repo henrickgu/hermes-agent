@@ -63,6 +63,16 @@ export type ChatMessage = {
    *  Drives the error card's layer label + actions; absent on older
    *  backends, where the card falls back to generic copy. */
   errorSurface?: ErrorSurface
+  /** How many failed turns this card stands for: consecutive failures of the
+   *  same surface fold into one card (lib/chat-messages/group-failure-cards),
+   *  and the card says so instead of the thread repeating itself. Absent or 1
+   *  means a single failure. */
+  failureCardCount?: number
+  /** A backend-authored machine notice (a finished background process, a failed
+   *  subagent turn). In the transcript these are `user` rows; on screen they are
+   *  one-line system rows. Failure grouping crosses them (they are what an
+   *  outage produces) but must never cross a real message or reply. */
+  machineNotice?: boolean
   branchGroupId?: string
   hidden?: boolean
   /** Sealed mid-turn commentary (`message.interim`) — rendered without the

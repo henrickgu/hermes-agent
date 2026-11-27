@@ -4102,6 +4102,15 @@ html[data-hermes-desktop-host='browser'] [data-slot='sidebar-container'] {
   font-weight: 700;
 }
 
+/* How many failed turns one card stands for (group-failure-cards): neutral, so the
+   count reads as a fact about the outage, not a new severity. */
+.aui-error-card-repeat {
+  margin-left: 0.4rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  opacity: 0.6;
+}
+
 .aui-error-card-body {
   font-weight: 400;
 }

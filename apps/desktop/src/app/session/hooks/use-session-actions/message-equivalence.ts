@@ -38,6 +38,9 @@ const COMPARED_FIELDS = [
   // Structured failure layer — drives the error card's title and action row,
   // so a change (e.g. resume replay attaching the descriptor) must repaint.
   'errorSurface',
+  // How many failed turns the card stands for — painted as the ×N badge, so a
+  // fold that lands later must repaint.
+  'failureCardCount',
   // Safety-refused display block — drives the greyed notice, so attaching or
   // changing it (resume replay) must repaint, like errorSurface.
   'contentRefused',
@@ -58,7 +61,15 @@ const COMPARED_FIELDS = [
   'durationS'
 ] as const
 
-const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId'] as const
+const IGNORED_FIELDS = [
+  'attachmentRefs',
+  'parts',
+  'serverRowSpan',
+  'submissionId',
+  // Display-neutral: it only tells the failure fold what it may cross, and the
+  // fold already ran by the time two lists are compared.
+  'machineNotice'
+] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.

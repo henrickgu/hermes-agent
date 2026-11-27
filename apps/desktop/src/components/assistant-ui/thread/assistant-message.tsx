@@ -970,6 +970,13 @@ const ErrorCard: FC<{ onDismiss?: () => void }> = ({ onDismiss }) => {
   const { t } = useI18n()
   const copy = t.assistant.thread
   const surface = useErrorSurface()
+
+  // How many failed turns this card stands for (group-failure-cards): an outage that
+  // kills several turns says so once instead of painting one identical card per turn.
+  const repeatCount = useAuiState(
+    state => state.message.metadata?.custom?.failureCardCount as number | undefined
+  )
+
   const errorText = useErrorText()
   const [detailsOpen, setDetailsOpen] = useState(false)
   const detailsId = useId()
@@ -983,7 +990,14 @@ const ErrorCard: FC<{ onDismiss?: () => void }> = ({ onDismiss }) => {
       <div className="aui-error-card-head">
         <SquareAlertIcon className="aui-error-card-icon" />
         <div className="aui-error-card-text">
-          <div className="aui-error-card-title">{title}</div>
+          <div className="aui-error-card-title">
+            {title}
+            {repeatCount !== undefined && repeatCount > 1 && (
+              <span className="aui-error-card-repeat" data-testid="error-card-repeat">
+                {`\u00d7${repeatCount}`}
+              </span>
+            )}
+          </div>
           <div className="aui-error-card-body">{body}</div>
         </div>
       </div>

@@ -7,6 +7,7 @@ import type { ContextSuggestion } from '@/app/types'
 import type { HermesConnection } from '@/global'
 import { browserFolderBasePath, readBrowserDefaultProjectDir } from '@/lib/browser-settings'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { groupFailureCards } from '@/lib/chat-messages/group-failure-cards'
 import {
   activeConnectionScopeSuffix,
   connectionScopeSuffix,
@@ -1647,7 +1648,14 @@ export const markSessionRead = (storedSessionId: string | null | undefined) => {
   $unreadFinishedSessionIds.set($unreadFinishedSessionIds.get().filter(id => !familyIds.has(id)))
 }
 
-export const setMessages = (next: Updater<ChatMessage[]>) => updateAtom($messages, next)
+// One card per failure episode: a provider outage that kills several turns used to
+// paint one identical error card per turn. Applied at the single write path so every
+// origin (hydration, reconciliation, live stream, resume replay, synthetic cards)
+// goes through it; the fold is idempotent, so re-applying on a settled list is a no-op.
+export const setMessages = (next: Updater<ChatMessage[]>) =>
+  updateAtom($messages, previous =>
+    groupFailureCards(typeof next === 'function' ? next(previous) : next)
+  )
 export const setFreshDraftReady = (next: Updater<boolean>) => updateAtom($freshDraftReady, next)
 
 // The fresh-draft identity lives in store/composer.ts with the draft stash it

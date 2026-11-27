@@ -772,6 +772,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     result.push({
       id: `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
+      // Failure grouping (group-failure-cards) crosses these one-line notices and
+      // must stop at anything a person or the model wrote.
+      ...(isMachineNotice(message.display_kind) ? { machineNotice: true as const } : {}),
       parts,
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),
       ...(message.display_kind === 'async_delegation_complete' || message.display_kind === 'process_complete'
