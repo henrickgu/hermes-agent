@@ -1,4 +1,5 @@
 import type { ChatMessage } from '@/lib/chat-messages'
+import { groupFailureCards } from '@/lib/chat-messages/group-failure-cards'
 import { $messages, $selectedStoredSessionId, setMessages } from '@/store/session'
 import type { TranscriptTailScope } from '@/store/transcript-tail-cache'
 import type { SessionMessagesResponse } from '@/types/hermes'
@@ -38,6 +39,10 @@ export function paintPrimaryTranscript(
     return false
   }
 
+  // The message writer groups failure cards. Register its idempotently
+  // normalized array before publication, so synchronous persist subscribers
+  // still recognize this portrait as provisional rather than fresh evidence.
+  messages = groupFailureCards(messages)
   paints.set(messages, {
     generation,
     storedSessionId,

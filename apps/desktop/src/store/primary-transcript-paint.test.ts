@@ -13,6 +13,21 @@ beforeEach(() => {
 })
 
 describe('primary transcript paint ownership', () => {
+  it.each(['cache', 'page'] as const)('keeps %s evidence when the message writer groups failure cards', source => {
+    const failures: ChatMessage[] = ['first', 'last'].map(id => ({
+      id, role: 'assistant', parts: [], error: 'synthetic failure',
+      errorSurface: { layer: 'provider', code: 'rate_limit', retryable: true, provider: 'synthetic', model: 'synthetic' }
+    }))
+
+    const page = source === 'page' ? { session_id: 'A', messages: [] } : undefined
+
+    paintPrimaryTranscript('A', 'default', failures, page)
+
+    expect($messages.get()).toHaveLength(1)
+    expect($messages.get()[0].failureCardCount).toBe(2)
+    expect(primaryTranscriptPaintFor('A', 'default')?.source).toBe(source)
+  })
+
   it('keeps page evidence under the exact current owner', () => {
     const page = { messages: [], session_id: 'A' }
     paintPrimaryTranscript('A', 'default', messages(), page)
