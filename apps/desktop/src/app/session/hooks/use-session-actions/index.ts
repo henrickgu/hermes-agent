@@ -45,6 +45,7 @@ import { clearSessionGoal } from '@/store/goals'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { adoptDraftPreviewTabs, prunePreviewTabsForSession } from '@/store/preview'
+import { adoptPrimaryTranscriptPaint, primaryTranscriptPaintFor } from '@/store/primary-transcript-paint'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
@@ -1271,6 +1272,22 @@ export function useSessionActions({
           return null
         }
 
+        // A matching bare stored id is not a matching owner. Keep the other
+        // runtime alive, but never paint/bind its explicitly foreign history.
+        const row = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, storedSessionId))
+        const scope = transcriptRestScope(capturedOwner, row, ambientResumeConnectionId())
+
+        if (
+          state.transcriptProvenance && scope &&
+          !hasPersistedDisplayTranscriptProvenance(state, createPersistedDisplayTranscriptProvenance({
+            lineageRootId: row?._lineage_root_id ?? null,
+            scope,
+            storedSessionId
+          }))
+        ) {
+          return null
+        }
+
         return { runtimeId, state }
       }
 
@@ -1728,14 +1745,16 @@ export function useSessionActions({
                 ) {
                   acceptedPersistedDisplayTranscript = Boolean(expectedProvenance)
 
-                  // The REST hydration is a newest-tail page; graft it onto any
-                  // older pages the previous view already backfilled so
-                  // re-activating a scrolled-back session keeps its history.
-                  // A long turn can push every rendered row off the newest page;
-                  // read older pages until they overlap so the graft keeps history.
+                  // Only a continuous reading surface owns a backfilled prefix.
+                  // A reopen targets the newest page; older-page overlap must
+                  // not block that page (and an old cache is not history proof).
+                  const backfilledMessages = resumedSameSelectedSession && hasValidProvenance
+                    ? cachedViewState.messages
+                    : []
+
                   const persistedTail = await extendRefreshPageToOverlap(
                     toChatMessages(persisted.messages),
-                    cachedViewState.messages,
+                    backfilledMessages,
                     olderPageReader(storedSessionId, sessionRestScope, persisted)
                   )
 
@@ -1746,7 +1765,7 @@ export function useSessionActions({
                     return
                   }
 
-                  const persistedMessages = graftRefreshedTailOntoBackfill(persistedTail, cachedViewState.messages)
+                  const persistedMessages = graftRefreshedTailOntoBackfill(persistedTail, backfilledMessages)
 
                   const runtimeMessages = toChatMessages(activated.messages)
                   const previousMessages = removeRepresentedLocalLiveProjection(cachedViewState.messages, activated)
@@ -1931,7 +1950,8 @@ export function useSessionActions({
       // for this route a few lines above) — clearing it unmounted every row and
       // remounted them from the REST page, the flash a just-viewed chat showed
       // on re-open. Only a transcript that is neither paint may be dropped.
-      const paintedForThisRoute = $messages.get() === provisional.messages || $messages.get() === warmPaint
+      const paintedForThisRoute = Boolean(primaryTranscriptPaintFor(storedSessionId, sessionRestScope)) ||
+        $messages.get() === provisional.messages || $messages.get() === warmPaint
 
       if (!resumedSameSelectedSession && $messages.get().length > 0 && !paintedForThisRoute) {
         setMessages([])
@@ -1943,41 +1963,15 @@ export function useSessionActions({
       provisional.paint(sessionRestScope)
       const cachedTailPaint = provisional.messages
 
-      // The reconciler's notion of "what was already on screen". A durable cached paint is
-      // provisional, not history — so a page that does NOT carry every painted row replaces it
-      // wholesale. A page that DOES carry all of them (the common tail refresh) is grafted onto
-      // the paint instead: replacing 8 rows with the same 8 plus 25 older ones remounts the
-      // visible turns and rides the text, which is exactly the jump the open still showed.
-      const viewMessagesForReconcile = (page?: SessionMessagesResponse): ChatMessage[] => {
+      // Initial paint is display-only, even when it shares ids with the new
+      // page. Treating it as backfilled history can resurrect a rewound tail.
+      // Once this resume accepts its page, normal live reconciliation resumes.
+      const viewMessagesForReconcile = (_page?: SessionMessagesResponse): ChatMessage[] => {
         const current = $messages.get()
 
-        if (cachedTailPaint === null || current !== cachedTailPaint) {
-          return current
-        }
-
-        if (!page) {
-          return []
-        }
-
-        const pageIds = new Set(toChatMessages(page.messages).map(message => message.id))
-
-        // A paint that covers most of the page is the same transcript one
-        // beat behind — a row the live turn produced whose durable id differs
-        // from the optimistic one. Grafting keeps every row mounted; treating
-        // it as "different" unmounted the whole transcript and remounted it,
-        // which is the flash the open showed on a chat that had just answered.
-        if (current.length === 0) {
-          return []
-        }
-
-        const matched = current.reduce((count, message) => (pageIds.has(message.id) ? count + 1 : count), 0)
-
-        // Measured on a real open: 40 painted rows, the page matched 28 of them
-        // (70%) — under the old 80% bar that meant "different transcript", so
-        // every row was unmounted and remounted 700 ms after the paint: the
-        // flash, and the scroll park that followed it. Half the rows is
-        // already the same conversation one beat behind.
-        return matched / current.length >= 0.5 ? current : []
+        return current === cachedTailPaint || primaryTranscriptPaintFor(storedSessionId, sessionRestScope)
+          ? []
+          : current
       }
 
       // A history load is not a live turn. Do not mark the incoming session
@@ -2031,10 +2025,14 @@ export function useSessionActions({
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
+        const earlyRoutePage = primaryTranscriptPaintFor(storedSessionId, sessionRestScope)?.page
+
         const prefetchPromise =
           watchWindow || options?.authoritativeSnapshot
             ? null
-            : getLatestSessionMessages(storedSessionId, sessionRestScope)
+            : earlyRoutePage
+              ? Promise.resolve(earlyRoutePage)
+              : getLatestSessionMessages(storedSessionId, sessionRestScope)
 
         let resumeRuntimeBaselineMessages: ChatMessage[] = []
         const resumeStartedAt = Date.now() / 1000
@@ -2109,6 +2107,11 @@ export function useSessionActions({
           prefetchApplied = true
           prefetchedStoredSessionId = prefetchedResult.session_id || storedSessionId
 
+          // The accepted page is now this resume's authoritative baseline.
+          if (isCurrentResume()) {
+            adoptPrimaryTranscriptPaint(storedSessionId, sessionRestScope)
+          }
+
           // The overlap reads await; skip painting if this resume went stale.
           if (isCurrentResume() && !chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
             setMessages(localSnapshot)
@@ -2119,7 +2122,9 @@ export function useSessionActions({
         const resumed = await resumePromise
         console.error(`[open-latency #9] attach ${(performance.now() - latencyStart).toFixed(0)}ms`)
 
-        const reread = await rereadPageAfterResumeBarrier(resumed, prefetchedPage, storedSessionId, sessionRestScope)
+        const reread = await rereadPageAfterResumeBarrier(
+          resumed, prefetchedPage, storedSessionId, sessionRestScope, Boolean(earlyRoutePage)
+        )
 
         if (reread.page) {
           ;({ page: prefetchedResult, snapshot: localSnapshot, transcript: prefetchedTranscriptMessages } = reread.page)

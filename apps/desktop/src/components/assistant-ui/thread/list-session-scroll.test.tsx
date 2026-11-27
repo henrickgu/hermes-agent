@@ -8,6 +8,8 @@ import { keybindAction } from '@/lib/keybinds/actions'
 import { setActiveProfile } from '@/store/profile'
 import {
   getThreadScrollPosition,
+  notifyThreadEditClose,
+  notifyThreadEditOpen,
   requestScrollToBottom,
   requestThreadPageScroll,
   saveThreadScrollPosition,
@@ -17,6 +19,7 @@ import {
 import { stubThreadEnvironment, stubThreadViewportSize } from '../test-utils'
 
 import { SESSION_SWITCHING_ATTRIBUTE } from './session-switching'
+import { TIMELINE_REVEAL_EVENT } from './timeline-data'
 import { TranscriptWindowProvider, type TranscriptWindowValue } from './transcript-window'
 
 import { Thread } from '.'
@@ -63,6 +66,88 @@ async function settleScroll(ticks = 3) {
       await new Promise<void>(resolve => window.setTimeout(resolve, 0))
     }
   })
+}
+
+function readAtOffset(viewport: HTMLElement, fromBottom: number) {
+  act(() => {
+    viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: -160, bubbles: true }))
+    viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight - fromBottom
+    viewport.dispatchEvent(new Event('scroll'))
+  })
+}
+
+function continuityPane(props: ScrollHarnessProps, visible: boolean) {
+  return (
+    <PaneVisibleContext.Provider value={visible}>
+      <PaneLifecycleContext.Provider value={visible ? 'visible' : 'hot-hidden'}>
+        <ScrollHarness {...props} />
+      </PaneLifecycleContext.Provider>
+    </PaneVisibleContext.Provider>
+  )
+}
+
+// Offset restoration is continuity in one mounted conversation, never opening
+// a saved conversation. Choose a real reading position, then shrink the hidden
+// layout before reveal so clamped/backfill cases still exercise their contract.
+async function renderReadingContinuity(props: ScrollHarnessProps, fromBottom: number) {
+  const revealHeight = scrollHeightValue
+  scrollHeightValue = Math.max(revealHeight, fromBottom + CLIENT_H + 1000)
+  const initial = { ...props, messages: sessionMessages(props.sessionKey ?? 'continuity') }
+  const mounted = render(continuityPane(initial, true))
+  await settleScroll(10)
+  readAtOffset(viewportEl(mounted.container), fromBottom)
+  await settleScroll(3)
+  mounted.rerender(continuityPane(initial, false))
+  scrollHeightValue = revealHeight
+  mounted.rerender(continuityPane(props, true))
+
+  return {
+    ...mounted,
+    rerenderProps(next: ScrollHarnessProps) {
+      mounted.rerender(continuityPane(next, true))
+    }
+  }
+}
+
+function controlContentResizes() {
+  const previousObserver = globalThis.ResizeObserver
+  const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>()
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      targets = new Set<Element>()
+      constructor(public callback: ResizeObserverCallback) {
+        observers.add(this)
+      }
+      observe(target: Element) {
+        this.targets.add(target)
+      }
+      unobserve(target: Element) {
+        this.targets.delete(target)
+      }
+      disconnect() {
+        this.targets.clear()
+      }
+    }
+  )
+
+  return {
+    deliver() {
+      for (const observer of observers) {
+        const targets = [...observer.targets].filter(el => el.getAttribute('data-slot') === 'aui_thread-content')
+
+        if (targets.length) {
+          observer.callback(
+            targets.map(target => ({ target, contentRect: { height: scrollHeightValue } })) as ResizeObserverEntry[],
+            observer as unknown as ResizeObserver
+          )
+        }
+      }
+    },
+    restore() {
+      vi.stubGlobal('ResizeObserver', previousObserver)
+    }
+  }
 }
 
 const createdAt = new Date('2026-08-01T00:00:00.000Z')
@@ -128,6 +213,260 @@ function ScrollHarness({
 }
 
 describe('list session-scroll restore', () => {
+  it.each(['page-up', 'timeline', 'wheel', 'pointer', 'edit'] as const)(
+    'honors explicit %s takeover before a scroll event can report reading', async input => {
+      const resize = controlContentResizes()
+      const mounted = render(<ScrollHarness messages={sessionMessages('intent')} sessionKey="intent" />)
+
+      try {
+        await settleScroll(10)
+        const vp = viewportEl(mounted.container)
+        const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+        try {
+          act(() => {
+            if (input === 'page-up') {
+              requestThreadPageScroll(-1, 'intent')
+            } else if (input === 'timeline') {
+              vp.dispatchEvent(new CustomEvent(TIMELINE_REVEAL_EVENT, {
+                detail: { id: 'u-intent-0', signal: new AbortController().signal, complete: vi.fn() }
+              }))
+            } else if (input === 'edit') {
+              notifyThreadEditOpen()
+              notifyThreadEditClose()
+            } else {
+              vp.dispatchEvent(input === 'wheel'
+                ? new WheelEvent('wheel', { deltaY: -120, bubbles: true })
+                : new Event('pointerdown'))
+            }
+          })
+          const readingTop = vp.scrollTop
+          act(() => {
+            scrollHeightValue += 1200
+            resize.deliver()
+          })
+          expect(vp.scrollTop).toBe(readingTop)
+        } finally {
+          raf.mockRestore()
+        }
+      } finally {
+        mounted.unmount()
+        resize.restore()
+      }
+    }
+  )
+
+  it.each(['page-up', 'timeline'] as const)('honors %s during the first opening frame', async input => {
+    const frames = new Map<number, FrameRequestCallback>()
+    let frameId = 0
+
+    const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.set(++frameId, callback)
+
+      return frameId
+    })
+
+    const cancel = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id) })
+    const resize = controlContentResizes()
+    const mounted = render(<ScrollHarness messages={sessionMessages('opening')} sessionKey="opening" />)
+
+    try {
+      const vp = viewportEl(mounted.container)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+      act(() => {
+        if (input === 'page-up') {
+          requestThreadPageScroll(-1, 'opening')
+        } else {
+          vp.dispatchEvent(new CustomEvent(TIMELINE_REVEAL_EVENT, {
+            detail: { id: 'u-opening-0', signal: new AbortController().signal, complete: vi.fn() }
+          }))
+        }
+      })
+      const readingTop = vp.scrollTop
+      act(() => {
+        scrollHeightValue += 1200
+        resize.deliver()
+        // Execute the previously queued settle/follow work as a real next
+        // frame. It must have been cancelled by the explicit input already.
+        const queued = [...frames.values()]
+        frames.clear()
+        queued.forEach(callback => callback(performance.now()))
+      })
+      expect(vp.scrollTop).toBe(readingTop)
+    } finally {
+      mounted.unmount()
+      resize.restore()
+      cancel.mockRestore()
+      raf.mockRestore()
+    }
+  })
+
+  it('preserves PageUp across hide/show before the browser emits scroll', async () => {
+    const props = { messages: sessionMessages('page-hide'), sessionKey: 'page-hide' }
+    const mounted = render(continuityPane(props, true))
+    await settleScroll(10)
+    const vp = viewportEl(mounted.container)
+    act(() => requestThreadPageScroll(-1, 'page-hide'))
+    const readingTop = vp.scrollTop
+    mounted.rerender(continuityPane(props, false))
+    act(() => { vp.scrollTop = 100 })
+    mounted.rerender(continuityPane(props, true))
+    await settleScroll(10)
+    expect(vp.scrollTop).toBe(readingTop)
+  })
+
+  it('relocks when the same revealed reader reaches bottom without the jump button', async () => {
+    const resize = controlContentResizes()
+    const mounted = await renderReadingContinuity({ messages: sessionMessages('relock'), sessionKey: 'relock' }, 800)
+
+    try {
+      await settleScroll(10)
+      const vp = viewportEl(mounted.container)
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+      try {
+        act(() => {
+          vp.scrollTop = scrollHeightValue - CLIENT_H
+          vp.dispatchEvent(new Event('scroll'))
+          scrollHeightValue += 1000
+          resize.deliver()
+        })
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+      } finally {
+        raf.mockRestore()
+      }
+    } finally {
+      mounted.unmount()
+      resize.restore()
+    }
+  })
+
+  it('relocks after an empty refresh when the same visible reader scrolls back to bottom', async () => {
+    const resize = controlContentResizes()
+    const props = { messages: sessionMessages('empty-refresh-relock'), sessionKey: 'empty-refresh-relock' }
+    const mounted = render(<ScrollHarness {...props} />)
+
+    try {
+      await settleScroll(10)
+      const vp = viewportEl(mounted.container)
+      readAtOffset(vp, 600)
+      mounted.rerender(<ScrollHarness {...props} messages={[]} />)
+      await settleScroll(3)
+      mounted.rerender(<ScrollHarness {...props} />)
+      await settleScroll(10)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H - 600)
+
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+      try {
+        act(() => {
+          vp.scrollTop = scrollHeightValue - CLIENT_H
+          vp.dispatchEvent(new Event('scroll'))
+          scrollHeightValue += 1000
+          resize.deliver()
+        })
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+      } finally {
+        raf.mockRestore()
+      }
+    } finally {
+      mounted.unmount()
+      resize.restore()
+    }
+  })
+
+  it.each([false, true])('opens a delayed transcript at bottom (switch first: %s)', async switchFirst => {
+    saveThreadScrollPosition('delayed', { kind: 'offset', fromBottom: 800 })
+
+    const mounted = render(<ScrollHarness messages={switchFirst ? sessionMessages('a') : []}
+      sessionKey={switchFirst ? 'a' : 'delayed'} />)
+
+    await settleScroll(10)
+
+    if (switchFirst) {
+      mounted.rerender(<ScrollHarness messages={[]} sessionKey="delayed" />)
+      await settleScroll(10)
+    }
+
+    mounted.rerender(<ScrollHarness messages={sessionMessages('delayed')} sessionKey="delayed" />)
+    await settleScroll(10)
+    expect(viewportEl(mounted.container).scrollTop).toBe(SCROLL_H - CLIENT_H)
+  })
+
+  it('opens a remounted conversation at the latest message, not its persisted reading offset', async () => {
+    const first = render(<ScrollHarness messages={sessionMessages('reopen')} sessionKey="reopen" />)
+    await settleScroll(10)
+    const vp = viewportEl(first.container)
+    act(() => {
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -160, bubbles: true }))
+      vp.scrollTop = SCROLL_H - CLIENT_H - 800
+      vp.dispatchEvent(new Event('scroll'))
+    })
+    first.unmount()
+    expect(getThreadScrollPosition('reopen')).toEqual({ kind: 'offset', fromBottom: 800 })
+
+    const reopened = render(<ScrollHarness messages={sessionMessages('reopen')} sessionKey="reopen" />)
+    await settleScroll(10)
+    expect(viewportEl(reopened.container).scrollTop).toBe(SCROLL_H - CLIENT_H)
+  })
+
+  it('pins the current switched session through cache-to-REST resize after its run ends', async () => {
+    const resize = controlContentResizes()
+    const mounted = render(<ScrollHarness isRunning messages={sessionMessages('a')} sessionKey="a" />)
+
+    try {
+      await settleScroll(10)
+      mounted.rerender(<ScrollHarness isRunning messages={sessionMessages('b')} sessionKey="b" />)
+      await settleScroll(10)
+      mounted.rerender(<ScrollHarness messages={sessionMessages('b')} sessionKey="b" />)
+      await settleScroll(10)
+      const vp = viewportEl(mounted.container)
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+      try {
+        act(() => {
+          scrollHeightValue += 2000
+          resize.deliver()
+        })
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+      } finally {
+        raf.mockRestore()
+      }
+    } finally {
+      mounted.unmount()
+      resize.restore()
+    }
+  })
+
+  it('PageUp takes ownership before a native scroll event or a resize can arrive', async () => {
+    const resize = controlContentResizes()
+    const mounted = render(<ScrollHarness messages={sessionMessages('a')} sessionKey="a" />)
+
+    try {
+      await settleScroll(10)
+      mounted.rerender(<ScrollHarness messages={sessionMessages('b')} sessionKey="b" />)
+      await settleScroll(10)
+      const vp = viewportEl(mounted.container)
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+      try {
+        act(() => requestThreadPageScroll(-1, 'b'))
+        const readingTop = vp.scrollTop
+        expect(readingTop).toBe(SCROLL_H - CLIENT_H * 2)
+        act(() => {
+          scrollHeightValue += 2000
+          resize.deliver()
+        })
+        expect(vp.scrollTop).toBe(readingTop)
+      } finally {
+        raf.mockRestore()
+      }
+    } finally {
+      mounted.unmount()
+      resize.restore()
+    }
+  })
+
   it('marks the chat surface data-session-switching while a switched transcript settles, then clears it', async () => {
     // The documented theme hook for chat-switch transitions: present from the
     // commit the new transcript lands until its scroll restore settles.
@@ -430,29 +769,23 @@ describe('list session-scroll restore', () => {
     expect(vp.dataset.following).toBe('true')
   })
 
-  it('restores a reading offset on return after switching away', async () => {
+  it('preserves manual reading in the same session, but opens every switched conversation at bottom', async () => {
     saveThreadScrollPosition('a', { fromBottom: 800, kind: 'offset' })
-
-    const { container, rerender } = render(<ScrollHarness messages={sessionMessages('a')} sessionKey="a" />)
+    const messages = sessionMessages('a')
+    const { container, rerender } = render(<ScrollHarness messages={messages} sessionKey="a" />)
     const vp = viewportEl(container)
+    await settleScroll(10)
+    expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+    readAtOffset(vp, 800)
+    rerender(<ScrollHarness messages={messages} sessionId="runtime-a" sessionKey="a" />)
+    await settleScroll(10)
+    expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H - 800)
 
-    await settleScroll()
-
-    expect(vp.scrollTop).toBe(SCROLL_H - 800 - CLIENT_H)
-
-    rerender(<ScrollHarness messages={sessionMessages('b')} sessionKey="b" />)
-    const vpB = viewportEl(container)
-
-    await settleScroll()
-
-    expect(vpB.scrollTop).toBe(SCROLL_H - CLIENT_H)
-
-    rerender(<ScrollHarness messages={sessionMessages('a')} sessionKey="a" />)
-    const vpA = viewportEl(container)
-
-    await settleScroll()
-
-    expect(vpA.scrollTop).toBe(SCROLL_H - 800 - CLIENT_H)
+    for (const key of ['b', 'a']) {
+      rerender(<ScrollHarness messages={sessionMessages(key)} sessionKey={key} />)
+      await settleScroll(10)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+    }
 
     // Globals switch before React commits the outgoing cleanup.
     for (const remote of [null, 'https://other.invalid']) {
@@ -465,10 +798,6 @@ describe('list session-scroll restore', () => {
   })
 
   it.each([0, 800])('restores a kept-alive pane after hidden layout drift (offset %i)', async offset => {
-    if (offset) {
-      saveThreadScrollPosition('a', { fromBottom: offset, kind: 'offset' })
-    }
-
     const messages = sessionMessages('a')
 
     const pane = (visible: boolean) => (
@@ -482,6 +811,11 @@ describe('list session-scroll restore', () => {
     const { container, rerender } = render(pane(true))
     await settleScroll()
     const vp = viewportEl(container)
+
+    if (offset) {
+      readAtOffset(vp, offset)
+    }
+
     expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H - offset)
     rerender(pane(false))
     // A hidden pane's smaller render budget / background refresh changes its
@@ -518,10 +852,6 @@ describe('list session-scroll restore', () => {
       }
     )
 
-    if (offset) {
-      saveThreadScrollPosition('a', { fromBottom: offset, kind: 'offset' })
-    }
-
     const messages = sessionMessages('a')
     let runtimeId: string | null = null
 
@@ -538,6 +868,15 @@ describe('list session-scroll restore', () => {
     try {
       const vp = viewportEl(container)
       await settleScroll(10)
+
+      if (offset) {
+        readAtOffset(vp, offset)
+        // Reveal is continuity and restores the chosen reading target through
+        // deferred row layout, unlike opening from a persisted offset.
+        rerender(pane(false))
+        rerender(pane(true))
+        await settleScroll(10)
+      }
 
       for (let round = 0; round < 4; round++) {
         if (round === 2) {
@@ -624,7 +963,6 @@ describe('list session-scroll restore', () => {
   })
 
   it.each([true, false])('keeps scroll ownership when profile switches before visibility: %s', async profileFirst => {
-    saveThreadScrollPosition('a', { fromBottom: 800, kind: 'offset' })
     const ownerKey = threadScrollStorageKey()
     const messages = sessionMessages('a')
 
@@ -639,6 +977,8 @@ describe('list session-scroll restore', () => {
     const { container, rerender } = render(pane(true))
     await settleScroll(10)
     const vp = viewportEl(container)
+
+    readAtOffset(vp, 800)
 
     if (profileFirst) {
       setActiveProfile('pr-bot')
@@ -671,7 +1011,7 @@ describe('list session-scroll restore', () => {
     expect(vp.scrollTop).toBeGreaterThanOrEqual(SCROLL_H - CLIENT_H - 1)
   })
 
-  it('restores remounted Bots from their explicit owners while a different profile is active', async () => {
+  it('opens remounted Bots at bottom and persists manual reading only to their explicit owner', async () => {
     const defaultKey = threadScrollStorageKey('default')
     const otherKey = threadScrollStorageKey('pr-bot')
     saveThreadScrollPosition('default-chat', { fromBottom: 800, kind: 'offset' }, defaultKey)
@@ -688,7 +1028,11 @@ describe('list session-scroll restore', () => {
 
     const { container, rerender } = render(pane('default'))
     await settleScroll(10)
-    expect(viewportEl(container).scrollTop).toBe(SCROLL_H - CLIENT_H - 800)
+    expect(viewportEl(container).scrollTop).toBe(SCROLL_H - CLIENT_H)
+    readAtOffset(viewportEl(container), 800)
+    act(() => window.dispatchEvent(new Event('beforeunload')))
+    expect(getThreadScrollPosition('default-chat', defaultKey)).toEqual({ kind: 'offset', fromBottom: 800 })
+    expect(getThreadScrollPosition('default-chat', otherKey)).toBeUndefined()
     act(() => requestScrollToBottom())
     await settleScroll(10)
     act(() => window.dispatchEvent(new Event('beforeunload')))
@@ -706,15 +1050,19 @@ describe('list session-scroll restore', () => {
     expect(getThreadScrollPosition('default-chat', otherKey)).toBeUndefined()
   })
 
-  it('re-arms restoration when a mounted transcript resolves a different owner profile', async () => {
+  it('keeps same-owner reading through runtime binding, but opens a resolved different owner at bottom', async () => {
     saveThreadScrollPosition('a', { fromBottom: 800, kind: 'offset' }, threadScrollStorageKey('default'))
-    setActiveProfile('pr-bot')
     const messages = sessionMessages('a')
-    const { container, rerender } = render(<ScrollHarness messages={messages} sessionKey="a" />)
+    const { container, rerender } = render(<ScrollHarness messages={messages} scrollProfile="default" sessionKey="a" />)
     await settleScroll(10)
-    rerender(<ScrollHarness messages={messages} scrollProfile="default" sessionKey="a" />)
+    const vp = viewportEl(container)
+    readAtOffset(vp, 800)
+    rerender(<ScrollHarness messages={messages} scrollProfile="default" sessionId="runtime-a" sessionKey="a" />)
     await settleScroll(10)
-    expect(viewportEl(container).scrollTop).toBe(SCROLL_H - CLIENT_H - 800)
+    expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H - 800)
+    rerender(<ScrollHarness messages={messages} scrollProfile="pr-bot" sessionKey="a" />)
+    await settleScroll(10)
+    expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
   })
 
   it('keeps bottom intent when content grows before a prepend and runtime binding', async () => {
@@ -736,40 +1084,42 @@ describe('list session-scroll restore', () => {
     expect(vp.scrollTop).toBeGreaterThanOrEqual(scrollHeightValue - CLIENT_H - 1)
   })
 
-  it('keeps a clamped cold offset parked until the transcript is tall enough', async () => {
+  it('keeps a same-session reading offset parked through an empty refresh until rows cover it', async () => {
     const pendingHistory = { olderAvailable: true, expandWindow: () => new Promise<boolean>(() => {}) }
-    saveThreadScrollPosition('b', { fromBottom: 800, kind: 'offset' })
     scrollHeightValue = CLIENT_H
 
-    const { container, rerender } = render(<ScrollHarness messages={[]} sessionKey="b" window={pendingHistory} />)
+    const { container, rerenderProps } = await renderReadingContinuity(
+      { messages: [], sessionKey: 'b', window: pendingHistory }, 800
+    )
+
     const vp = viewportEl(container)
 
     await settleScroll()
 
     scrollHeightValue = 1000
-    rerender(<ScrollHarness messages={sessionMessages('b')} sessionKey="b" window={pendingHistory} />)
+    rerenderProps({ messages: sessionMessages('b'), sessionKey: 'b', window: pendingHistory })
     await settleScroll(20)
 
     expect(vp.scrollTop).toBe(0)
 
-    rerender(<ScrollHarness messages={sessionMessages('b', 2)} sessionKey="b" window={pendingHistory} />)
+    rerenderProps({ messages: sessionMessages('b', 2), sessionKey: 'b', window: pendingHistory })
     await settleScroll()
 
     expect(vp.scrollTop).toBe(0)
 
     scrollHeightValue = 2000
-    rerender(<ScrollHarness messages={sessionMessages('b', 3)} sessionKey="b" window={pendingHistory} />)
+    rerenderProps({ messages: sessionMessages('b', 3), sessionKey: 'b', window: pendingHistory })
     await settleScroll()
 
     expect(vp.scrollTop).toBe(2000 - CLIENT_H - 800)
 
     saveThreadScrollPosition('c', { fromBottom: 800, kind: 'offset' })
     scrollHeightValue = 1000
-    rerender(<ScrollHarness messages={sessionMessages('c')} sessionKey="c" window={pendingHistory} />)
+    rerenderProps({ messages: sessionMessages('c'), sessionKey: 'c', window: pendingHistory })
     await settleScroll(20)
     act(() => vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true })))
     scrollHeightValue = 2000
-    rerender(<ScrollHarness messages={sessionMessages('c', 3)} sessionKey="c" window={pendingHistory} />)
+    rerenderProps({ messages: sessionMessages('c', 3), sessionKey: 'c', window: pendingHistory })
     await settleScroll()
     // jsdom has no native scroll anchoring; the browser probe checks the
     // resulting reader position. Here the abandoned target must not return.
@@ -794,12 +1144,11 @@ describe('list session-scroll restore', () => {
   })
 
   it.each(['exhausted', 'failed'] as const)('releases an unreachable restore when history is %s', async outcome => {
-    saveThreadScrollPosition('lost', { fromBottom: 9000, kind: 'offset' })
     const expandWindow = vi.fn(async () => false)
     const history = { olderAvailable: outcome === 'failed', expandWindow }
 
-    const { container, getByText } = render(
-      <ScrollHarness messages={sessionMessages('lost')} sessionKey="lost" window={history} />
+    const { container, getByText } = await renderReadingContinuity(
+      { messages: sessionMessages('lost'), sessionKey: 'lost', window: history }, 9000
     )
 
     // Separate acts let the stepped budget and parked-target effects commit.
@@ -820,18 +1169,17 @@ describe('list session-scroll restore', () => {
   })
 
   it('lets downward wheel intent cancel a clamped restore before delayed history arrives', async () => {
-    saveThreadScrollPosition('cancel', { fromBottom: 9000, kind: 'offset' })
     const history = { olderAvailable: true, expandWindow: () => new Promise<boolean>(() => {}) }
 
-    const { container, rerender } = render(
-      <ScrollHarness messages={sessionMessages('cancel')} sessionKey="cancel" window={history} />
+    const { container, rerenderProps } = await renderReadingContinuity(
+      { messages: sessionMessages('cancel'), sessionKey: 'cancel', window: history }, 9000
     )
 
     await settleScroll(20)
     const vp = viewportEl(container)
     act(() => vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 200, bubbles: true })))
     scrollHeightValue = 12000
-    rerender(<ScrollHarness messages={sessionMessages('cancel', 2)} sessionKey="cancel" window={history} />)
+    rerenderProps({ messages: sessionMessages('cancel', 2), sessionKey: 'cancel', window: history })
     await settleScroll(10)
     expect(vp.scrollTop).not.toBe(12000 - CLIENT_H - 9000)
   })
@@ -886,7 +1234,6 @@ describe('list session-scroll restore', () => {
   })
 
   it('waits for a history page before requesting another or spending the restore budget', async () => {
-    saveThreadScrollPosition('async', { fromBottom: 9000, kind: 'offset' })
     let finish!: (applied: boolean) => void
     let beforePrepend: (() => void) | undefined
 
@@ -900,8 +1247,8 @@ describe('list session-scroll restore', () => {
 
     const window = { olderAvailable: true, expandWindow }
 
-    const { container, rerender } = render(
-      <ScrollHarness messages={sessionMessages('async')} sessionKey="async" window={window} />
+    const { container, rerenderProps } = await renderReadingContinuity(
+      { messages: sessionMessages('async'), sessionKey: 'async', window }, 9000
     )
 
     await waitFor(() => expect(expandWindow).toHaveBeenCalled())
@@ -918,7 +1265,7 @@ describe('list session-scroll restore', () => {
     expect(expandWindow).toHaveBeenCalledTimes(1)
     act(() => {
       scrollHeightValue = 12000
-      rerender(<ScrollHarness messages={sessionMessages('async', 3)} sessionKey="async" window={window} />)
+      rerenderProps({ messages: sessionMessages('async', 3), sessionKey: 'async', window })
       finish(true)
     })
     await settleScroll(20)
@@ -926,7 +1273,7 @@ describe('list session-scroll restore', () => {
     expect(expandWindow).toHaveBeenCalledTimes(1)
   })
 
-  it('spends pages to regrow toward a saved offset the mounted window cannot cover', async () => {
+  it('spends pages to regrow toward the same-session reading offset after hidden budget shrink', async () => {
     // Heavy turns so the transcript is windowed by the render budget; a saved
     // offset far below the mounted window must auto-spend pages (the same
     // Show-earlier path) instead of stranding at the clamped top.
@@ -974,9 +1321,8 @@ describe('list session-scroll restore', () => {
     const ctlGroups = await stableGroups(ctl.container)
     ctl.unmount()
 
-    // Deep saved offset — the regrow effect spends pages toward it.
-    saveThreadScrollPosition('regrow', { fromBottom: 999999, kind: 'offset' })
-    const deep = render(<ScrollHarness messages={messages} sessionKey="regrow" />)
+    // Deep manual reading — reveal regrows the same mounted conversation.
+    const deep = await renderReadingContinuity({ messages, sessionKey: 'regrow' }, 999999)
     const deepGroups = await stableGroups(deep.container)
 
     expect(ctlGroups).toBeGreaterThan(0)

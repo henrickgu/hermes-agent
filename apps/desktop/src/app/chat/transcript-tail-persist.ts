@@ -3,112 +3,144 @@ import { useEffect } from 'react'
 import { ambientOwnerConnectionId } from '@/api/client'
 import { transcriptRestScope } from '@/app/session/hooks/use-session-actions/provisional-transcript'
 import { cachedSessionRow } from '@/app/session/hooks/use-session-actions/utils'
-import { $messages, $selectedStoredSessionId } from '@/store/session'
-import { saveTranscriptTail } from '@/store/transcript-tail-cache'
+import type { ChatMessage } from '@/lib/chat-messages'
+import { primaryTranscriptPaintFor } from '@/store/primary-transcript-paint'
+import { isReadOnlyRuntimeId } from '@/store/read-only-transcript'
+import { $sessionStates, knownOwnerForSession } from '@/store/session-states'
+import {
+  invalidateTranscriptTailWrite, saveTranscriptTail, transcriptTailRevision,
+  type TranscriptTailScope, transcriptTailWriteGeneration
+} from '@/store/transcript-tail-cache'
 
-/**
- * Keep the durable transcript-tail cache CURRENT for the conversation on
- * screen, not just for conversations that were re-opened.
- *
- * The resume path writes the tail, which is why a re-open was instant but a
- * conversation you had just been using was not: nothing wrote it while it was
- * live. After a restart the very session the user was in — often the biggest,
- * busiest one — was the one missing from the cache.
- *
- * Debounced on purpose: a streaming turn republishes messages many times a
- * second, and serializing a 40-message tail per delta would cost more than it
- * saves. The debounce only has to be shorter than "close the window", and a
- * flush runs on leaving the session anyway.
- */
+import { useSessionView } from './session-view'
 
-const SAVE_DEBOUNCE_MS = 2500
+// A fixed checkpoint deadline, not a trailing debounce. Continuous streaming
+// must not postpone saving settled rows indefinitely.
+const SAVE_CHECKPOINT_MS = 2500
 
-function persist(storedSessionId: string): void {
-  // Settled rows only: the streaming placeholder carries an id the stored
-  // transcript will never repeat, and one such row was enough to make the open
-  // replace the whole painted tail (the flash on a chat that had just answered).
-  const messages = $messages.get().filter(message => !message.pending)
-
-  if (!storedSessionId || messages.length === 0) {
-    return
-  }
-
-  saveTranscriptTail(
-    storedSessionId,
-    messages,
-    transcriptRestScope(undefined, cachedSessionRow(storedSessionId), ambientOwnerConnectionId() ?? '')
-  )
+interface Snapshot {
+  id: string
+  messages: ChatMessage[]
+  scope: TranscriptTailScope | undefined
+  revision: string | undefined
+  expectedGeneration: number
 }
 
+/** Persist the SessionView's own settled portrait, never a mutable global
+ * mirror read later under a different stored id. Identity atoms can publish in
+ * either order during a switch; only a matching runtime slice proves ownership. */
 export function useTranscriptTailPersist(): void {
+  const view = useSessionView()
+
   useEffect(() => {
     let timer: number | undefined
-    let pending: null | string = null
+    let pending: Snapshot | null = null
+    let selected = view.$storedId.get()
+    let blockedMessages: ChatMessage[] | undefined
 
     const flush = () => {
-      timer = undefined
-      const id = pending
-      pending = null
-
-      // Only the session still on screen is evidence of anything.
-      if (!id || $selectedStoredSessionId.get() !== id) {
-        return
-      }
-
-      persist(id)
-    }
-
-    const schedule = (storedSessionId: string) => {
-      pending = storedSessionId
-
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-      }
-
-      timer = window.setTimeout(flush, SAVE_DEBOUNCE_MS)
-    }
-
-    const stopMessages = $messages.subscribe(list => {
-      const id = $selectedStoredSessionId.get()
-
-      if (!id || list.length === 0) {
-        return
-      }
-
-      schedule(id)
-    })
-
-    // Switching away (or unmounting the chat) persists the frame that was on
-    // screen — exactly the portrait the next click should paint. The selection
-    // has ALREADY changed by the time this runs, so the guard the debounced
-    // path uses would refuse the write; the messages in the store still belong
-    // to the session being left.
-    const stopSelection = $selectedStoredSessionId.subscribe(next => {
-      if (!pending || pending === next) {
-        return
-      }
-
-      const leaving = pending
-      pending = null
-
       if (timer !== undefined) {
         window.clearTimeout(timer)
         timer = undefined
       }
 
-      persist(leaving)
+      const snapshot = pending
+      pending = null
+
+      if (snapshot) {
+        saveTranscriptTail(snapshot.id, snapshot.messages, snapshot.scope, {
+          revision: snapshot.revision, expectedGeneration: snapshot.expectedGeneration
+        })
+      }
+    }
+
+    const capture = () => {
+      const id = view.$storedId.get()
+      const list = view.$messages.get()
+      const runtimeId = view.$runtimeId.get()
+      const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
+
+      if (!id || list === blockedMessages) {
+        return
+      }
+
+      // A selected id is presentation, not evidence that an independently
+      // publishing runtime's rows belong to it. Fail closed through the gap.
+      if (runtimeId && (!state || state.storedSessionId !== id || state.messages !== list)) {
+        return
+      }
+
+      const row = cachedSessionRow(id)
+      const owner = knownOwnerForSession(runtimeId ?? id)
+
+      const scope = transcriptRestScope(
+        typeof owner === 'object' && owner ? owner : undefined,
+        typeof owner === 'string' ? { ...row, id, profile: owner } as typeof row : row,
+        ambientOwnerConnectionId() ?? ''
+      )
+
+      // A provisional portrait is not a new transcript observation. In
+      // particular it cannot certify a newer sidebar revision as cached.
+      if (view.kind === 'primary' && primaryTranscriptPaintFor(id, scope)?.source === 'cache') {
+        return
+      }
+
+      // A tile's temporary display runtime can still contain only the durable
+      // cache. Wait for its REST provenance before treating that copy as new
+      // evidence, otherwise an old tail certifies the newest sidebar revision.
+      if (view.kind === 'tile' && isReadOnlyRuntimeId(runtimeId) && !state?.transcriptProvenance) {
+        return
+      }
+
+      const messages = list.filter(message => !message.pending)
+
+      if (messages.length === 0) {
+        return
+      }
+
+      // Capture both freshness and write ownership now, not when the timer
+      // fires after a newer page or a newer sidebar observation has arrived.
+      invalidateTranscriptTailWrite(id, scope)
+      pending = {
+        id,
+        messages,
+        scope,
+        revision: !view.$busy.get() && list.every(message => !message.pending && !message.interim)
+          ? transcriptTailRevision(row) : undefined,
+        expectedGeneration: transcriptTailWriteGeneration(id, scope)
+      }
+
+      if (timer === undefined) {
+        timer = window.setTimeout(flush, SAVE_CHECKPOINT_MS)
+      }
+    }
+
+    const stopMessages = view.$messages.subscribe(capture)
+
+    const stopSelection = view.$storedId.subscribe(next => {
+      if (selected === next) {
+        return
+      }
+
+      // Flush the already captured old frame, NOT whatever array the newly
+      // active runtime may have published before this selection notification.
+      flush()
+      selected = next
+      blockedMessages = view.$messages.get()
+      // A matched runtime slice is safe even when it changed before selection.
+      const runtimeId = view.$runtimeId.get()
+      const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
+
+      if (state?.storedSessionId === next && state.messages === blockedMessages) {
+        blockedMessages = undefined
+        capture()
+      }
     })
 
     return () => {
       stopMessages()
       stopSelection()
-
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timer = undefined
-      }
-
       flush()
     }
-  }, [])
+  }, [view])
 }

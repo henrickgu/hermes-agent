@@ -72,12 +72,13 @@ export async function rereadPageAfterResumeBarrier(
   resumed: Pick<SessionResumeResult, 'inflight' | 'messages' | 'pending' | 'queued'> & { running?: boolean },
   early: GraftedTranscriptPage | null,
   storedSessionId: string,
-  scope: ProfileScope
+  scope: ProfileScope,
+  refreshEarlyPage = false
 ): Promise<ResumeBarrierReread> {
   const owner = ownerPendingTurns(resumed.pending)
   const tail = early?.snapshot.at(-1)
 
-  if (!early || !tail || resumed.messages?.length) {
+  if (!early || (!tail && !refreshEarlyPage) || resumed.messages?.length) {
     return { page: null, owner }
   }
 
@@ -85,9 +86,11 @@ export async function rereadPageAfterResumeBarrier(
     resumed.running === false &&
     !resumed.inflight &&
     !resumed.queued &&
-    !early.transcript.some(message => message.id === tail.id)
+    !early.transcript.some(message => message.id === tail?.id)
 
-  if (!idleWithLocalTail && !journaledTurnFinished(storedSessionId, owner)) {
+  // A route page may predate metadata/dial by seconds. Reuse it for paint,
+  // then revalidate once after attach so a reply completed in that gap lands.
+  if (!refreshEarlyPage && !idleWithLocalTail && !journaledTurnFinished(storedSessionId, owner)) {
     return { page: null, owner }
   }
 

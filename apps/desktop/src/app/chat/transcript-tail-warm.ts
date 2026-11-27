@@ -8,7 +8,9 @@ import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import {
   loadTranscriptTail,
   saveTranscriptTail,
-  type TranscriptTailScope
+  transcriptTailRevision,
+  type TranscriptTailScope,
+  transcriptTailWriteGeneration
 } from '@/store/transcript-tail-cache'
 
 /**
@@ -24,9 +26,9 @@ import {
  *
  * Bounded on purpose:
  *  - one request at a time, spaced out, so the user's own reads keep priority;
- *  - each session is attempted once per window (a failed warm is not retried
- *    in a loop — a real open still fetches it);
- *  - skipped when the tail is already cached, and for the session on screen.
+ *  - each scope/session/revision is attempted once (including failures);
+ *  - newer revisions coalesce while queued; there is no polling or TTL;
+ *  - cache existence only suppresses a read when its revision also matches.
  */
 
 const MAX_CONCURRENT = 1
@@ -34,21 +36,25 @@ const START_GAP_MS = 150
 
 interface WarmJob {
   id: string
+  key: string
+  revision?: string
   scope: TranscriptTailScope | undefined
 }
 
-const attempted = new Set<string>()
+const attempted = new Map<string, string | undefined>()
 const queue: WarmJob[] = []
 let inFlight = 0
 let timer: number | undefined
+let epoch = 0
 
 /** Forget what was attempted (profile switch re-homes the cache). */
 export function forgetWarmedTranscripts(): void {
-  attempted.clear()
+  resetTranscriptTailWarm()
 }
 
 /** Test-only: drop queued work and timers between cases. */
 export function resetTranscriptTailWarm(): void {
+  epoch += 1
   attempted.clear()
   queue.length = 0
   inFlight = 0
@@ -71,18 +77,27 @@ function pump(): void {
   }
 
   inFlight += 1
+  const requestEpoch = epoch
+  const generation = transcriptTailWriteGeneration(job.id, job.scope)
 
   void getLatestSessionMessages(job.id, job.scope, { passive: true })
     .then(page => {
       // The open path is already authoritative once the user is on it.
-      if ($selectedStoredSessionId.get() === job.id) {
+      if (requestEpoch !== epoch || $selectedStoredSessionId.get() === job.id || attempted.get(job.key) !== job.revision) {
         return
       }
 
-      saveTranscriptTail(job.id, toChatMessages(page.messages), job.scope)
+      saveTranscriptTail(job.id, toChatMessages(page.messages), job.scope, {
+        expectedGeneration: generation,
+        revision: job.revision
+      })
     })
     .catch(() => undefined)
     .finally(() => {
+      if (requestEpoch !== epoch) {
+        return
+      }
+
       inFlight -= 1
       timer = window.setTimeout(() => {
         timer = undefined
@@ -91,18 +106,25 @@ function pump(): void {
     })
 }
 
-function enqueue(id: string, scope: TranscriptTailScope | undefined, attemptKey: string): void {
-  if (!id || attempted.has(attemptKey)) {
+function enqueue(id: string, scope: TranscriptTailScope | undefined, key: string, revision?: string): void {
+  if (!id || (attempted.has(key) && attempted.get(key) === revision)) {
     return
   }
 
-  attempted.add(attemptKey)
+  attempted.set(key, revision)
 
-  if (loadTranscriptTail(id, scope)) {
+  // Only the newest observed revision is worth fetching when this slot opens.
+  const queuedIndex = queue.findIndex(job => job.key === key)
+
+  if (queuedIndex >= 0) {
+    queue.splice(queuedIndex, 1)
+  }
+
+  if (loadTranscriptTail(id, scope, revision)) {
     return
   }
 
-  queue.push({ id, scope })
+  queue.push({ id, key, revision, scope })
   pump()
 }
 
@@ -118,7 +140,8 @@ export function warmTranscriptTail(row: SessionInfo | undefined): void {
     }
 
     const scope = transcriptRestScope(undefined, row, ambientOwnerConnectionId() ?? '')
-    enqueue(row.id, scope, `${row.profile ?? ''}::${row.connection_id ?? ''}::${row.id}`)
+    const revision = transcriptTailRevision(row)
+    enqueue(row.id, scope, JSON.stringify([scope, row.id]), revision)
   } catch {
     // Warming is best effort — never let it break a row render.
   }

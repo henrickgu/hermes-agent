@@ -22,6 +22,46 @@ afterEach(() => {
 })
 
 describe('transcript tail cache', () => {
+  it('preserves useful entries when quota retry cannot fit a new tail', () => {
+    for (let index = 0; index < 40; index += 1) {
+      saveTranscriptTail(`quota-${index}`, [msg(`kept-${index}`)], 'default')
+    }
+
+    const original = window.localStorage.setItem.bind(window.localStorage)
+
+    const quota = vi.spyOn(window.localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key.includes('cannot-fit')) {
+        throw new DOMException('full', 'QuotaExceededError')
+      }
+
+      original(key, value)
+    })
+
+    try {
+      saveTranscriptTail('cannot-fit', [msg('large', 40_000)], 'default')
+
+      const survivors = Array.from({ length: 40 }, (_, index) => loadTranscriptTail(`quota-${index}`, 'default'))
+        .filter(Boolean)
+
+      expect(survivors.length).toBeGreaterThanOrEqual(30)
+      expect(loadTranscriptTail('cannot-fit', 'default')).toBeNull()
+    } finally {
+      quota.mockRestore()
+    }
+  })
+
+  it('checks a session revision without hiding its older display-only tail', () => {
+    saveTranscriptTail('revision', [msg('old')], 'default', { revision: 'r1' })
+
+    expect(loadTranscriptTail('revision', 'default', 'r1')?.[0].id).toBe('old')
+    expect(loadTranscriptTail('revision', 'default', 'r2')).toBeNull()
+    expect(loadTranscriptTail('revision', 'default')?.[0].id).toBe('old')
+
+    saveTranscriptTail('revision', [msg('new')], 'default', { revision: 'r2' })
+    expect(loadTranscriptTail('revision', 'default', 'r2')?.[0].id).toBe('new')
+    expect(loadTranscriptTail('revision', 'other', 'r2')).toBeNull()
+  })
+
   it('round-trips a session tail keyed by stored id', () => {
     saveTranscriptTail('sess-a', [msg('1'), msg('2')])
 

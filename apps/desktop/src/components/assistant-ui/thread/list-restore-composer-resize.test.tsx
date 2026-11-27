@@ -2,9 +2,10 @@ import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime }
 import { act, render } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { rescopeConnectionScopedStores } from '@/lib/connection-scoped'
 import { setActiveProfile } from '@/store/profile'
-import { saveThreadScrollPosition, threadScrollTargetTop } from '@/store/thread-scroll'
+import { threadScrollTargetTop } from '@/store/thread-scroll'
 
 import { stubThreadEnvironment, stubThreadViewportSize } from '../test-utils'
 
@@ -172,11 +173,25 @@ describe('list post-settle restore vs composer-only resize', () => {
   })
 
   it('does not rewrite scrollTop when only composer clearance grows; content growth still restores', async () => {
-    saveThreadScrollPosition('a', { fromBottom: FROM_BOTTOM, kind: 'offset' })
+    const messages = sessionMessages('a')
 
-    const { container } = render(<ScrollHarness messages={sessionMessages('a')} sessionKey="a" />)
+    const pane = (visible: boolean) => (
+      <PaneVisibleContext.Provider value={visible}>
+        <ScrollHarness messages={messages} sessionKey="a" />
+      </PaneVisibleContext.Provider>
+    )
+
+    const { container, rerender } = render(pane(true))
     const vp = viewportEl(container)
 
+    await settleScroll()
+    act(() => {
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -160, bubbles: true }))
+      vp.scrollTop = SCROLL_H - CLIENT_H - FROM_BOTTOM
+      vp.dispatchEvent(new Event('scroll'))
+    })
+    rerender(pane(false))
+    rerender(pane(true))
     await settleScroll()
 
     const restoredTop = SCROLL_H - CLIENT_H - FROM_BOTTOM

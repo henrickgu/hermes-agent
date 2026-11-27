@@ -63,7 +63,41 @@ export type TranscriptTailScope =
 
 interface CacheEntry {
   messages: ChatMessage[]
+  revision?: string
   savedAt: number
+}
+
+export interface TranscriptTailWriteOptions {
+  /** Revision of the authoritative session row used for this snapshot. */
+  revision?: string
+  /** Compare-and-write token captured BEFORE starting a background read. */
+  expectedGeneration?: number
+}
+
+let writeSequence = 0
+let clearGeneration = 0
+const writeGenerations = new Map<string, number>()
+
+export function transcriptTailWriteGeneration(id: string, scope?: TranscriptTailScope): number {
+  return writeGenerations.get(entrySuffix(id.trim(), scope)) ?? clearGeneration
+}
+
+/** Invalidate a background read as soon as newer foreground evidence exists. */
+export function invalidateTranscriptTailWrite(id: string, scope?: TranscriptTailScope): void {
+  writeGenerations.set(entrySuffix(id.trim(), scope), ++writeSequence)
+}
+
+/** A row revision, not a wall-clock TTL: idle renders must not poll REST. */
+export function transcriptTailRevision(row: {
+  last_active?: number | null
+  message_count?: number | null
+  ended_at?: number | null
+} | undefined): string | undefined {
+  if (row?.last_active == null && row?.message_count == null && row?.ended_at == null) {
+    return undefined
+  }
+
+  return JSON.stringify([row?.last_active ?? null, row?.message_count ?? null, row?.ended_at ?? null])
 }
 
 let legacyPurged = false
@@ -221,7 +255,8 @@ function slimMessages(messages: ChatMessage[], tail: number): ChatMessage[] {
 export function saveTranscriptTail(
   storedSessionId: string,
   messages: ChatMessage[],
-  scope?: TranscriptTailScope
+  scope?: TranscriptTailScope,
+  options: TranscriptTailWriteOptions = {}
 ): void {
   const id = (storedSessionId ?? '').trim()
   const store = storage()
@@ -230,7 +265,13 @@ export function saveTranscriptTail(
     return
   }
 
-  const entry: CacheEntry = { messages: messages.slice(-TAIL_MESSAGES), savedAt: Date.now() }
+  if (options.expectedGeneration !== undefined && options.expectedGeneration !== transcriptTailWriteGeneration(id, scope)) {
+    return
+  }
+
+  invalidateTranscriptTailWrite(id, scope)
+
+  const entry: CacheEntry = { messages: messages.slice(-TAIL_MESSAGES), revision: options.revision, savedAt: Date.now() }
 
   // Shrink rather than drop: a session dominated by a few huge tool results
   // still caches its recent turns, so the next open has something to paint.
@@ -238,7 +279,7 @@ export function saveTranscriptTail(
 
   for (const tail of [TAIL_MESSAGES, ...FALLBACK_TAILS]) {
     try {
-      serialized = JSON.stringify({ messages: entry.messages.slice(-tail), savedAt: entry.savedAt })
+      serialized = JSON.stringify({ ...entry, messages: entry.messages.slice(-tail) })
     } catch {
       return // non-serializable parts (live handles) — skip, never throw
     }
@@ -253,7 +294,7 @@ export function saveTranscriptTail(
   if (!serialized) {
     for (const tail of SLIM_TAILS) {
       try {
-        serialized = JSON.stringify({ messages: slimMessages(messages, tail), savedAt: entry.savedAt })
+        serialized = JSON.stringify({ ...entry, messages: slimMessages(messages, tail) })
       } catch {
         return
       }
@@ -279,25 +320,23 @@ export function saveTranscriptTail(
     // Quota exceeded. Drop the coldest quarter and retry once: clearing every
     // entry would cost every other chat its instant paint to save this one.
     try {
-      evictOldestEntries(store, Math.ceil(MAX_ENTRIES / 4))
+      evictOldestEntries(store, Math.ceil(readIndex(store).length / 4))
       store.setItem(PREFIX + suffix, serialized)
       touchIndex(store, suffix)
     } catch {
-      // Still no room — last resort is the old clear-everything behaviour.
-      try {
-        clearTranscriptTails()
-        store.setItem(PREFIX + suffix, serialized)
-        touchIndex(store, suffix)
-      } catch {
-        // Storage genuinely unavailable; instant paint just won't happen.
-      }
+      // Give up on this write, not on every other conversation's cached tail.
+      // Other localStorage consumers may own the quota we cannot recover.
     }
   }
 }
 
 /** Cached tail for a stored session, or null. Corrupt entries self-evict.
  *  Only entries saved under the SAME owning scope are returned (#94828). */
-export function loadTranscriptTail(storedSessionId: string, scope?: TranscriptTailScope): ChatMessage[] | null {
+export function loadTranscriptTail(
+  storedSessionId: string,
+  scope?: TranscriptTailScope,
+  revision?: string
+): ChatMessage[] | null {
   const id = (storedSessionId ?? '').trim()
   const store = storage()
 
@@ -324,6 +363,12 @@ export function loadTranscriptTail(storedSessionId: string, scope?: TranscriptTa
       throw new Error('empty')
     }
 
+    // An older entry may still paint provisionally, but cannot suppress a
+    // refresh for a newer session revision. Legacy entries have no revision.
+    if (revision !== undefined && parsed.revision !== revision) {
+      return null
+    }
+
     // Repair, don't just trust: a tail persisted by an older build (or by a
     // producer bug) can carry two `tool-call` parts with one `toolCallId`
     // inside a single message. This path paints DIRECTLY into the view, and a
@@ -347,6 +392,7 @@ export function loadTranscriptTail(storedSessionId: string, scope?: TranscriptTa
  *  same stored id stay intact. */
 export function dropTranscriptTail(storedSessionId: string, scope?: TranscriptTailScope): void {
   const id = (storedSessionId ?? '').trim()
+  invalidateTranscriptTailWrite(id, scope)
   const store = storage()
 
   if (!store || !id) {
@@ -472,6 +518,8 @@ export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile:
 
 /** Wipe the whole cache (connection/mode re-home, quota recovery). */
 export function clearTranscriptTails(): void {
+  clearGeneration = ++writeSequence
+  writeGenerations.clear()
   const store = storage()
 
   if (!store) {

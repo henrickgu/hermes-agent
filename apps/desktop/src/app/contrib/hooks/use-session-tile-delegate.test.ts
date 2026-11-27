@@ -200,14 +200,14 @@ describe('useSessionTileDelegate resumeTile', () => {
     expect(ambientRequest).not.toHaveBeenCalled()
   })
 
-  it('reuses a warm binding that still carries a transcript', async () => {
+  it('can explicitly reuse a warm binding without a transcript refresh', async () => {
     const stateA = { busy: false, messages: [{ id: 'm1' }], storedSessionId: 'stored-a' }
     const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-a', 'runtime-a']]) }
     const sessionStateByRuntimeIdRef = { current: new Map([['runtime-a', stateA]]) }
     const requestGateway = vi.fn(async () => ({}) as never)
 
     renderTile(requestGateway, { runtimeIdByStoredSessionIdRef, sessionStateByRuntimeIdRef })
-    const runtimeId = await sessionTileDelegate()!.resumeTile('stored-a')
+    const runtimeId = await sessionTileDelegate()!.resumeTile('stored-a', { refreshTranscript: false })
 
     expect(runtimeId).toBe('runtime-a')
     expect(requestGateway).not.toHaveBeenCalled()

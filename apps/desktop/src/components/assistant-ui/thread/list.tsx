@@ -24,7 +24,6 @@ import { messagePaintWeight } from '@/lib/render-weight'
 import { cn } from '@/lib/utils'
 import {
   COMPOSER_CLEARANCE_SLOT,
-  getThreadScrollPosition,
   onScrollToBottomRequest,
   onThreadEditClose,
   onThreadEditOpen,
@@ -261,6 +260,16 @@ export function subscribeToThreadForeground(shouldReanchor: () => boolean, onRea
     frameId = null
     framePending = false
   }
+}
+
+// Navigation owns a fresh bottom target; input owns reading until the user
+// reaches/jumps to the bottom. The identity includes the persistence scope so
+// another session/profile cannot inherit either the target or reading intent.
+interface ThreadScrollIntent {
+  phase: 'opening-bottom' | 'following' | 'reading'
+  position: ThreadScrollState
+  sessionKey: string | null | undefined
+  storageKey: string
 }
 
 interface ThreadMessageListProps {
@@ -637,15 +646,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const windowRequestRef = useRef<object | null>(null)
   const windowCommitRef = useRef<string | null>(null)
   const jumpRestoreRef = useRef<(() => void) | null>(null)
-  const isRunning = useAuiState(s => s.thread.isRunning)
-  // Read by the resize-pin callback so a turn boundary doesn't rebuild its
-  // scroll listener and ResizeObserver.
-  const isRunningRef = useRef(isRunning)
-  isRunningRef.current = isRunning
   const clearanceRef = useRef<HTMLDivElement>(null)
-  // Session the settle loop last armed for, so a re-arm within the same load
-  // is distinguishable from a switch to a different transcript.
-  const settleKeyRef = useRef(sessionKey)
 
   // Record where the view should land once a prepend has grown the content,
   // measured from the BOTTOM so the added height doesn't invalidate it. A
@@ -665,7 +666,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     // Preserve bottom intent rather than a temporary gap before resize-follow.
     restoreFromBottomRef.current =
-      liveScrollStateRef.current.kind === 'bottom' ? el.clientHeight : el.scrollHeight - el.scrollTop
+      scrollIntentRef.current.phase !== 'reading' ? el.clientHeight : el.scrollHeight - el.scrollTop
     anchorHeightRef.current = el.scrollHeight
   }, [scrollRef])
 
@@ -839,10 +840,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   useEffect(
     () =>
       subscribeToThreadForeground(
-        () => isAtBottom,
+        () => scrollIntentRef.current.phase !== 'reading',
         () => void scrollToBottomUnlessSelecting()
       ),
-    [isAtBottom, scrollToBottomUnlessSelecting]
+    [scrollToBottomUnlessSelecting]
   )
 
   const endEditHold = useCallback(() => {
@@ -859,6 +860,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
 
     endEditHold()
+    cancelRestoreRef.current?.()
     stopScroll()
     el.setAttribute('data-editing', 'true')
   }, [endEditHold, scrollRef, stopScroll])
@@ -868,11 +870,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   useEffect(() => () => endEditHold(), [endEditHold])
   // New run → snap to the latest turn only when already near the bottom.
   useAuiEvent('thread.runStart', () => {
-    cancelRestoreRef.current?.()
     const el = scrollRef.current
 
     if (el && shouldSnapOnRunStart(el.scrollHeight - el.scrollTop - el.clientHeight)) {
-      scrollToBottomUnlessSelecting()
+      jumpRestoreRef.current?.()
+    } else {
+      cancelRestoreRef.current?.()
     }
   })
 
@@ -895,7 +898,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   }
 
   const scrollStorageKey = scrollOwner.storageKey
-  const restoredStorageKeyRef = useRef(scrollStorageKey)
+
+  const scrollIntentRef = useRef<ThreadScrollIntent>({
+    phase: 'opening-bottom',
+    position: THREAD_SCROLL_BOTTOM,
+    sessionKey,
+    storageKey: scrollStorageKey
+  })
 
   const liveScrollStateRef = useRef<ThreadScrollState>(THREAD_SCROLL_BOTTOM)
   // Key the restore loop has already applied to the current transcript — the
@@ -903,14 +912,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // its own key (an empty-transcript instance still holds the PREVIOUS
   // session's live state and must not file it under the new key).
   const restoredContentKeyRef = useRef<string | null | undefined>(undefined)
-  /** Session whose open was decided as "land on the latest message". Held for
-   *  the whole load (cache paint → first content re-arm) so no later pass
-   *  restores a stale pixel offset over that decision. */
-  const forcedBottomKeyRef = useRef<string | null>(null)
-  /** True once the user scrolled/clicked the thread after a switch. While it
-   *  is false the transcript stays pinned to the bottom, through the cache
-   *  paint, the page replacement and any budget growth. */
-  const userTookOverRef = useRef(false)
 
   // eslint-disable-next-line no-restricted-syntax -- DOM-event cache (scroll/ResizeObserver callbacks), not an atom mirror
   useEffect(() => {
@@ -936,33 +937,26 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     const update = () => {
       previousResizeMetrics = resizeMetrics()
       liveScrollStateRef.current = threadScrollStateFromMetrics(el)
+      const intent = scrollIntentRef.current
+
+      intent.position = liveScrollStateRef.current
+
+      if (intent.phase === 'reading' && intent.position.kind === 'bottom' && !el.hasAttribute('data-editing')) {
+        intent.phase = 'following'
+      }
     }
 
     const onResize = () => {
-      // A page replacing the cached tail, or a budget step prepending turns,
-      // changes the height under a viewport that never moved: keeping the
-      // pixel offset lands the reader mid-history. While the load still owns
-      // the position (no user input since the switch) the bottom is the
-      // target that was asked for, so re-pin it here.
-      if (!userTookOverRef.current && forcedBottomKeyRef.current === sessionKey && !el.hasAttribute('data-editing')) {
-        el.scrollTop = el.scrollHeight
-      }
-
       const nextResizeMetrics = resizeMetrics()
 
-      // Same transcript-only metric as the restore loop: a composer-only resize
-      // (every keystroke) grows the clearance spacer, not the rows, so it is
-      // distinguishable from streamed content. The pre-growth metrics hold the
-      // reader's position, so a reader who scrolled up is never yanked back
-      // (#108941); use-stick-to-bottom stays the single scroll owner otherwise.
-      // An open inline edit holds the viewport (beginEditHold), so its growing
-      // bubble is never followed.
+      // Read current intent, not a sessionKey captured by this long-lived
+      // subscription. A cache/REST replacement follows only until input takes
+      // ownership, including PageUp/timeline before a native scroll event.
       if (
-        isRunningRef.current &&
+        scrollIntentRef.current.phase !== 'reading' &&
         !el.hasAttribute('data-editing') &&
-        shouldReapplyFrozenThreadScrollOffset(THREAD_SCROLL_BOTTOM, true, previousResizeMetrics, nextResizeMetrics) &&
-        threadScrollStateFromMetrics({ ...previousResizeMetrics, scrollTop: el.scrollTop }).kind === 'bottom' &&
-        !hasTranscriptTextSelection(el)
+        !hasTranscriptTextSelection(el) &&
+        shouldReapplyFrozenThreadScrollOffset(THREAD_SCROLL_BOTTOM, true, previousResizeMetrics, nextResizeMetrics)
       ) {
         el.scrollTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
       }
@@ -1000,29 +994,16 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     return () => window.removeEventListener('beforeunload', flush)
   }, [scrollStorageKey, sessionKey])
 
-  // Reset the cap and restore the remembered scroll state on mount + every
-  // session switch (messages swap in place on a long-lived runtime, so
-  // sessionKey is the only signal). Sessions the user left mid-read reapply
-  // their exact distance-from-bottom; sticky-bottom sessions pin to the bottom.
-  // The swap is multi-step and lays out over many frames; letting the library
-  // follow re-pins every frame to a moving target — visible as ~10 scroll
-  // jumps. Instead: quiet it, glue to the remembered target until the height
-  // holds steady, then hand back (locked at the bottom, escaped at an offset).
-  // Live streaming afterward uses the normal resize follow.
+  // A mount, session change, or owner-scope change is an opening: land on the
+  // latest message regardless of persisted offsets. A visibility toggle or
+  // same-session empty refresh is continuity: retain this instance's chosen
+  // reading position. Glue the target through the initial multi-frame layout,
+  // then follow bottom growth until explicit reading input takes ownership.
   //
-  // `hasGroups` joins sessionKey as a dep because a COLD load changes the key
-  // while the transcript is still empty and publishes messages hundreds of ms
-  // later. Keyed on the switch alone the loop measured an EMPTY viewport, saw
-  // a stable height in two frames, and handed back "settled" before the
-  // transcript existed — so the turns painted at scrollTop 0 and only snapped
-  // down once use-stick-to-bottom's ResizeObserver noticed, a full-viewport
-  // lurch on every cold load. The empty→non-empty flip re-arms for the
-  // transcript that actually arrived; being a boolean, it cannot re-fire on a
-  // streaming append. The restore must re-run at first content too — that is
-  // what `restoredContentKeyRef` gates: one restore per key AFTER its
-  // transcript exists. The effect cleanup is the record point: it runs with
-  // the OLD session's closure, synchronously in the commit that swaps
-  // transcripts.
+  // `hasGroups` joins the identity so a delayed transcript arms the loop when
+  // its first rows actually exist, not against the empty viewport. The cleanup
+  // records only the outgoing, settled identity, before a new opening replaces
+  // its intent. Hidden layout cannot overwrite that last visible position.
   useLayoutEffect(() => {
     const el = scrollRef.current
 
@@ -1030,10 +1011,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       return
     }
 
-    // A kept-alive Bot pane can shrink its render budget or refresh messages
-    // while hidden. Preserve its last visible position, not that background
-    // layout, and re-arm the normal restore loop when the pane is revealed.
-    // The outgoing visible effect's cleanup has already saved its position.
+    const storageKey = scrollStorageKey
+
+    const sessionSwitched =
+      scrollIntentRef.current.sessionKey !== sessionKey || scrollIntentRef.current.storageKey !== storageKey
+
+    if (sessionSwitched) {
+      scrollIntentRef.current = { phase: 'opening-bottom', position: THREAD_SCROLL_BOTTOM, sessionKey, storageKey }
+      liveScrollStateRef.current = THREAD_SCROLL_BOTTOM
+    }
+
+    // Visibility is not navigation. Retain this instance's reading target
+    // through background budget shrinkage; a different identity opens at bottom
+    // even when it first arrives without messages or in a hidden pane.
     if (!paneVisible) {
       loadSettledRef.current = false
       restoredContentKeyRef.current = null
@@ -1041,11 +1031,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
       return
     }
-
-    // Cleanup belongs to the subscription owner, not the newly active globals.
-    const storageKey = scrollStorageKey
-    const sessionSwitched = settleKeyRef.current !== sessionKey || restoredStorageKeyRef.current !== storageKey
-    restoredStorageKeyRef.current = storageKey
 
     const plan = planThreadScrollRestore(
       sessionSwitched ? undefined : restoredContentKeyRef.current,
@@ -1067,6 +1052,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // the session's real reading position.
     const record = () => {
       if (sessionKey && loadSettledRef.current && restoredContentKeyRef.current === sessionKey) {
+        scrollIntentRef.current.position = liveScrollStateRef.current
         saveThreadScrollPosition(sessionKey, liveScrollStateRef.current, storageKey)
       }
     }
@@ -1081,7 +1067,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       // before the swap) and would re-pin the arriving one to garbage. The
       // re-arm below restores from the remembered position instead.
       loadSettledRef.current = false
-      settleKeyRef.current = sessionKey
       restoreFromBottomRef.current = null
 
       return record
@@ -1092,20 +1077,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       return record
     }
 
-    // A switch decides "bottom" ONCE, and the re-arm that follows (cache paint
-    // → first content) must honour that decision: reading the remembered
-    // offset again on the re-arm parked the view on an old message that the
-    // same session had saved on an earlier visit. Cleared on the next switch.
-    if (sessionSwitched) {
-      forcedBottomKeyRef.current = sessionKey ?? null
-      userTookOverRef.current = false
-    }
-
-    const remembered =
-      !sessionSwitched && forcedBottomKeyRef.current !== sessionKey && sessionKey
-        ? getThreadScrollPosition(sessionKey, storageKey)
-        : undefined
-    let target = remembered ?? THREAD_SCROLL_BOTTOM
+    // Only continuity in this mounted identity may restore reading. Persisted
+    // offsets from a previous visit are deliberately not an opening decision.
+    const intent = scrollIntentRef.current
+    let target = intent.phase === 'reading' ? intent.position : THREAD_SCROLL_BOTTOM
 
     // The previous session's parting state must not leak into this one: from
     // here every scroll/RO event describes the restored session.
@@ -1119,6 +1094,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     let ownScrollTop: number | null = null
 
     const applyTarget = (node: HTMLElement) => {
+      if (node.hasAttribute('data-editing') || hasTranscriptTextSelection(node)) {
+        return
+      }
+
       node.scrollTop = threadScrollTargetTop(target, node)
       ownScrollTop = node.scrollTop
     }
@@ -1137,7 +1116,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // this one — a switch owns the position outright. The empty→non-empty
     // re-arm is the SAME load, whose in-flight anchor is still correct.
     if (sessionSwitched) {
-      settleKeyRef.current = sessionKey
       restoreFromBottomRef.current = null
     }
 
@@ -1170,6 +1148,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         releaseSwitching()
 
         if (target.kind === 'bottom') {
+          intent.phase = 'following'
           // Hand back to use-stick-to-bottom locked, so late async growth
           // (images, highlight) keeps following the bottom.
           void scrollToBottomUnlessSelecting('instant')
@@ -1229,48 +1208,23 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
 
     const cancelRestore = () => {
-      userTookOverRef.current = true
+      intent.phase = 'reading'
+      intent.position = threadScrollStateFromMetrics(el)
       applyRestoreRef.current = null
       resizeObserver.disconnect()
       cancelAnimationFrame(rafId)
       releaseSwitching()
-
-      if (loadSettledRef.current) {
-        return
-      }
-
-      // Input wins even at a clamped top, where no scroll event fires.
+      // Input is authoritative even before the browser emits `scroll`, and
+      // even after settle. Never leave a bottom-follow writer armed behind it.
       stopScroll()
       loadSettledRef.current = true
-      liveScrollStateRef.current = threadScrollStateFromMetrics(el)
-
-      // A takeover is NOT a pending prepend. `restoreFromBottomRef` means "the
-      // next taller commit must keep this distance from the bottom" — written
-      // here it had no prepend to wait for and no consumer to clear it, so it
-      // outlived the load it belonged to: every later commit (a streamed row,
-      // a budget step, a page) re-applied `scrollTop = scrollHeight - fromBottom`
-      // and moved the reader who had just taken over, and `restorePending`
-      // stayed set — which is one of the gates that switches automatic
-      // "show earlier" off for the rest of the session. The reader owns the
-      // viewport from here; the settle loop's own park (a clamped offset still
-      // waiting for content) stays where it is, consumed by the grow effect.
+      liveScrollStateRef.current = intent.position
       restoreFromBottomRef.current = null
     }
 
-    cancelRestoreRef.current = target.kind === 'offset' ? cancelRestore : () => resizeObserver.disconnect()
+    cancelRestoreRef.current = cancelRestore
 
     const onWheel = (event: WheelEvent) => {
-      userTookOverRef.current = true
-      resizeObserver.disconnect()
-
-      // A wheel/trackpad scroll-up is explicit reading intent. Break the
-      // bottom-follow synchronously, before a same-frame content resize can
-      // ask use-stick-to-bottom to re-pin while its delayed scroll handler
-      // still considers the thread locked.
-      if (event.deltaY < 0) {
-        stopScroll()
-      }
-
       if (event.deltaY !== 0) {
         cancelRestore()
       }
@@ -1285,6 +1239,20 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         return
       }
 
+      // Reaching bottom transfers reading back to following regardless of
+      // listener order. An empty refresh re-arms this layout listener after
+      // the long-lived metrics listener; do not cancel its new bottom intent
+      // merely because this closure still held the previous reading offset.
+      if (threadScrollStateFromMetrics(el).kind === 'bottom' && !el.hasAttribute('data-editing')) {
+        target = THREAD_SCROLL_BOTTOM
+        intent.phase = 'following'
+        intent.position = target
+        liveScrollStateRef.current = target
+        restoreFromBottomRef.current = null
+
+        return
+      }
+
       cancelRestore()
     }
 
@@ -1293,6 +1261,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       // A jump replaces reading intent, including an in-flight prepend anchor.
       // Re-arm resize protection: deferred markdown may grow after this click.
       target = THREAD_SCROLL_BOTTOM
+      intent.phase = 'following'
+      intent.position = target
       restoreFromBottomRef.current = null
       liveScrollStateRef.current = target
 
@@ -1348,13 +1318,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     return holdSessionSwitching(scrollRef.current)
   }, [paneVisible, scrollRef, sessionLoading])
-
-  // A thread can mount with a run already active, without a runStart event.
-  useEffect(() => {
-    if (isRunning) {
-      cancelRestoreRef.current?.()
-    }
-  }, [hasGroups, isRunning, sessionKey])
 
   // A window request owns no position while in flight. Capture at application
   // time, when the reader may be somewhere else. A session/visibility change
@@ -1497,6 +1460,11 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         }
 
         el.scrollTop += direction * el.clientHeight
+        // Discrete keyboard navigation has already moved the viewport. Save it
+        // now: a pane hide/refresh may commit before the native scroll event.
+        liveScrollStateRef.current = threadScrollStateFromMetrics(el)
+        scrollIntentRef.current.position = liveScrollStateRef.current
+        scrollIntentRef.current.phase = liveScrollStateRef.current.kind === 'bottom' ? 'following' : 'reading'
       }, sessionKey ?? null),
     [hiddenCount, isAtBottom, olderAvailable, scrollRef, sessionKey, showEarlier, stopScroll]
   )

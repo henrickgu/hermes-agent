@@ -1,5 +1,6 @@
 import type { SessionInfo } from '@/hermes'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { paintPrimaryTranscript } from '@/store/primary-transcript-paint'
 import { $messages, setMessages } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { loadTranscriptTail, type TranscriptTailScope } from '@/store/transcript-tail-cache'
@@ -49,7 +50,7 @@ export function provisionalTranscriptPaint(storedSessionId: string, isCurrent: (
       messages = loadTranscriptTail(storedSessionId, scope)
 
       if (messages) {
-        setMessages(messages)
+        paintPrimaryTranscript(storedSessionId, scope, messages)
       }
     }
   }
