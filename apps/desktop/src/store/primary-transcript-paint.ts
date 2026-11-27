@@ -34,9 +34,9 @@ export function paintPrimaryTranscript(
   scope: TranscriptTailScope | undefined,
   messages: ChatMessage[],
   page?: SessionMessagesResponse
-): boolean {
+): ChatMessage[] | null {
   if ($selectedStoredSessionId.get() !== storedSessionId) {
-    return false
+    return null
   }
 
   // The message writer groups failure cards. Register its idempotently
@@ -52,7 +52,7 @@ export function paintPrimaryTranscript(
   })
   setMessages(messages)
 
-  return true
+  return messages
 }
 
 export function primaryTranscriptPaintFor(storedSessionId: string, scope: TranscriptTailScope | undefined) {

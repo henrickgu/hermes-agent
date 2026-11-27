@@ -47,11 +47,11 @@ export function provisionalTranscriptPaint(storedSessionId: string, isCurrent: (
         return
       }
 
-      messages = loadTranscriptTail(storedSessionId, scope)
+      const cached = loadTranscriptTail(storedSessionId, scope)
 
-      if (messages) {
-        paintPrimaryTranscript(storedSessionId, scope, messages)
-      }
+      // Keep the published, normalized array. The message writer may group
+      // failure cards, so the raw cache array cannot own later clear/rollback.
+      messages = cached ? paintPrimaryTranscript(storedSessionId, scope, cached) : null
     }
   }
 }

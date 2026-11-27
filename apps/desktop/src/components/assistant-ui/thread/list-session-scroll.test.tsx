@@ -24,6 +24,10 @@ import { TranscriptWindowProvider, type TranscriptWindowValue } from './transcri
 
 import { Thread } from '.'
 
+// Keep jsdom's actual frame scheduler before the shared helper replaces it.
+const realRequestAnimationFrame = window.requestAnimationFrame.bind(window)
+const realCancelAnimationFrame = window.cancelAnimationFrame.bind(window)
+
 stubThreadEnvironment()
 stubThreadViewportSize()
 
@@ -64,6 +68,24 @@ async function settleScroll(ticks = 3) {
   await act(async () => {
     for (let tick = 0; tick < ticks; tick += 1) {
       await new Promise<void>(resolve => window.setTimeout(resolve, 0))
+    }
+  })
+}
+
+function restoreRealAnimationFrames() {
+  const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(realRequestAnimationFrame)
+  const cancel = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(realCancelAnimationFrame)
+
+  return () => {
+    cancel.mockRestore()
+    raf.mockRestore()
+  }
+}
+
+async function animationFrames(count: number) {
+  await act(async () => {
+    for (let frame = 0; frame < count; frame += 1) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
     }
   })
 }
@@ -212,8 +234,90 @@ function ScrollHarness({
   )
 }
 
+describe('streaming input scroll ownership with real animation frames', () => {
+  it.each(['control', 'wheel-down', 'wheel-no-op', 'pointerdown', 'keydown', 'page-down'] as const)(
+    'keeps following after %s at bottom without a native scroll event', async input => {
+      const restoreFrames = restoreRealAnimationFrames()
+      const resize = controlContentResizes()
+      const mounted = render(<ScrollHarness isRunning messages={sessionMessages('follow')} sessionKey="follow" />)
+
+      try {
+        await animationFrames(4)
+        const vp = viewportEl(mounted.container)
+        expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+        act(() => {
+          if (input === 'wheel-down' || input === 'wheel-no-op') {
+            vp.dispatchEvent(new WheelEvent('wheel', { deltaY: input === 'wheel-down' ? 120 : 0, bubbles: true }))
+          } else if (input === 'pointerdown') {
+            vp.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+          } else if (input === 'keydown') {
+            vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }))
+          } else if (input === 'page-down') {
+            requestThreadPageScroll(1, 'follow')
+          }
+        })
+        act(() => {
+          scrollHeightValue += 1200
+          resize.deliver()
+        })
+        // No native scroll is manufactured to rescue a lock escaped at bottom.
+        const immediateTop = vp.scrollTop
+        await animationFrames(24)
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+        expect(immediateTop).toBe(scrollHeightValue - CLIENT_H)
+        act(() => {
+          scrollHeightValue += 800
+          resize.deliver()
+        })
+        await animationFrames(4)
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+      } finally {
+        mounted.unmount()
+        resize.restore()
+        restoreFrames()
+      }
+    }
+  )
+
+  it.each(['wheel-down', 'pointerdown', 'keydown'] as const)(
+    'honors %s takeover away from bottom before a native scroll event', async input => {
+      const restoreFrames = restoreRealAnimationFrames()
+      const resize = controlContentResizes()
+      const mounted = render(<ScrollHarness isRunning messages={sessionMessages('reader')} sessionKey="reader" />)
+
+      try {
+        await animationFrames(4)
+        const vp = viewportEl(mounted.container)
+        expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+        const readingTop = SCROLL_H - CLIENT_H - 600
+        act(() => {
+          vp.scrollTop = readingTop
+
+          if (input === 'wheel-down') {
+            vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }))
+          } else if (input === 'pointerdown') {
+            vp.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+          } else {
+            vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }))
+          }
+
+          scrollHeightValue += 1200
+          resize.deliver()
+        })
+        expect(vp.scrollTop).toBe(readingTop)
+        await animationFrames(24)
+        expect(vp.scrollTop).toBe(readingTop)
+      } finally {
+        mounted.unmount()
+        resize.restore()
+        restoreFrames()
+      }
+    }
+  )
+})
+
 describe('list session-scroll restore', () => {
-  it.each(['page-up', 'timeline', 'wheel', 'pointer', 'edit'] as const)(
+  it.each(['page-up', 'page-up-key', 'timeline', 'wheel', 'pointer', 'edit'] as const)(
     'honors explicit %s takeover before a scroll event can report reading', async input => {
       const resize = controlContentResizes()
       const mounted = render(<ScrollHarness messages={sessionMessages('intent')} sessionKey="intent" />)
@@ -227,6 +331,8 @@ describe('list session-scroll restore', () => {
           act(() => {
             if (input === 'page-up') {
               requestThreadPageScroll(-1, 'intent')
+            } else if (input === 'page-up-key') {
+              vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }))
             } else if (input === 'timeline') {
               vp.dispatchEvent(new CustomEvent(TIMELINE_REVEAL_EVENT, {
                 detail: { id: 'u-intent-0', signal: new AbortController().signal, complete: vi.fn() }
@@ -235,12 +341,23 @@ describe('list session-scroll restore', () => {
               notifyThreadEditOpen()
               notifyThreadEditClose()
             } else {
+              if (input === 'pointer') {
+                // A scrollbar/rail interaction already away from bottom is a
+                // takeover; merely pressing a pointer at bottom is not.
+                vp.scrollTop = SCROLL_H - CLIENT_H - 600
+              }
+
               vp.dispatchEvent(input === 'wheel'
                 ? new WheelEvent('wheel', { deltaY: -120, bubbles: true })
                 : new Event('pointerdown'))
             }
           })
           const readingTop = vp.scrollTop
+
+          if (input === 'pointer') {
+            expect(readingTop).toBe(SCROLL_H - CLIENT_H - 600)
+          }
+
           act(() => {
             scrollHeightValue += 1200
             resize.deliver()

@@ -21,10 +21,11 @@ describe('primary transcript paint ownership', () => {
 
     const page = source === 'page' ? { session_id: 'A', messages: [] } : undefined
 
-    paintPrimaryTranscript('A', 'default', failures, page)
+    const published = paintPrimaryTranscript('A', 'default', failures, page)
 
     expect($messages.get()).toHaveLength(1)
     expect($messages.get()[0].failureCardCount).toBe(2)
+    expect(published).toBe($messages.get())
     expect(primaryTranscriptPaintFor('A', 'default')?.source).toBe(source)
   })
 
@@ -37,7 +38,7 @@ describe('primary transcript paint ownership', () => {
   })
   it('does not publish into a different selected session', () => {
     const original = $messages.get()
-    expect(paintPrimaryTranscript('B', 'default', messages())).toBe(false)
+    expect(paintPrimaryTranscript('B', 'default', messages())).toBeNull()
     expect($messages.get()).toBe(original)
   })
   it('revokes evidence across A-to-B-to-A even if an old array is reused', () => {

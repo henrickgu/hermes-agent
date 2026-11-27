@@ -3,22 +3,24 @@ import { useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useRouteTranscriptPaint } from '@/app/chat/route-transcript-paint'
+import { useTranscriptTailPersist } from '@/app/chat/transcript-tail-persist'
 import { sessionRoute } from '@/app/routes'
 import { getLatestSessionMessages, getOlderSessionMessages, type SessionInfo } from '@/hermes'
-import { toChatMessages } from '@/lib/chat-messages'
+import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { ensureGatewayProfile } from '@/store/profile'
 import {
-  $messages, setActiveSessionId, setConnection, setMessages,
+  $messages, _resetSessionOwnerHintsForTests, setActiveSessionId, setConnection, setMessages,
   setSelectedStoredSessionId, setSessions
 } from '@/store/session'
 import { clearAllSessionStates } from '@/store/session-states'
-import { clearTranscriptTails, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { clearTranscriptTails, loadTranscriptTail, saveTranscriptTail, transcriptTailRevision } from '@/store/transcript-tail-cache'
 import type { SessionMessagesResponse } from '@/types/hermes'
 
 import { deferred } from '../../../test/deferred'
 
 import { useSessionActions } from './use-session-actions'
+import * as sessionActionUtils from './use-session-actions/utils'
 import { useSessionStateCache } from './use-session-state-cache'
 
 const { routedRequest } = vi.hoisted(() => ({ routedRequest: vi.fn() }))
@@ -80,6 +82,7 @@ function useHarness(routePaint: boolean, requestGateway: Parameters<typeof useSe
 }
 
 beforeEach(() => {
+  _resetSessionOwnerHintsForTests()
   clearAllSessionStates()
   clearTranscriptTails()
   setConnection(null)
@@ -92,6 +95,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   clearAllSessionStates()
   clearTranscriptTails()
   setSelectedStoredSessionId(null)
@@ -101,6 +105,60 @@ afterEach(() => {
 })
 
 describe('opening transcript authority', () => {
+  it.each(['durable', 'warm'] as const)('replaces grouped provisional failures from %s before gateway attach without certifying them as fresh', async source => {
+    const resolvedRow = { ...row, profile: 'resolved-owner', last_active: 2, message_count: 3 }
+
+    const failures: ChatMessage[] = ['foreign-f1', 'foreign-f2'].map(id => ({
+      id, role: 'assistant', parts: [], error: 'Synthetic failure',
+      errorSurface: { layer: 'provider', code: 'rate_limit', retryable: true, provider: 'synthetic', model: 'synthetic' }
+    }))
+
+    const owned: ChatMessage[] = [{ id: 'b-cache', role: 'assistant', parts: [{ type: 'text', text: 'RESOLVED OWNER' }] }]
+    saveTranscriptTail(row.id, failures, 'default', { revision: 'old-a' })
+    saveTranscriptTail(row.id, owned, resolvedRow.profile, { revision: 'old-b' })
+    vi.spyOn(sessionActionUtils, 'resolveStoredSession').mockImplementationOnce(async () => {
+      setSessions([resolvedRow])
+
+      return resolvedRow
+    })
+    const gateway = deferred<void>()
+    vi.mocked(ensureGatewayProfile).mockReturnValue(gateway.promise)
+    vi.mocked(getLatestSessionMessages).mockResolvedValue(page(1, 3))
+    const requestGateway = vi.fn().mockResolvedValue(resumed)
+
+    const { result, unmount } = renderHook(() => {
+      const actions = useHarness(false, requestGateway)
+      useTranscriptTailPersist()
+
+      return actions
+    })
+
+    if (source === 'warm') {
+      act(() => result.current.seedWarm({
+        ...createClientSessionState(row.id, failures),
+        transcriptProvenance: {
+          connectionId: '', coverage: 'latest-page', lineageRootId: null,
+          profile: 'default', source: 'persisted-display', storedSessionId: row.id
+        }
+      }))
+    }
+
+    let pending!: Promise<unknown>
+    act(() => { pending = result.current.resumeSession(row.id, true) })
+    await waitFor(() => expect(ensureGatewayProfile).toHaveBeenCalled())
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 2700)) })
+    const whileAttaching = $messages.get().map(message => message.id)
+    const oldRevisionSurvived = loadTranscriptTail(row.id, resolvedRow.profile, 'old-b')?.[0].id === 'b-cache'
+    const provisionalWasNotCertified = loadTranscriptTail(row.id, resolvedRow.profile, transcriptTailRevision(resolvedRow)) === null
+    await act(async () => { gateway.resolve(); await pending })
+    unmount()
+
+    expect(whileAttaching).toEqual(['b-cache'])
+    expect(oldRevisionSurvived).toBe(true)
+    expect(provisionalWasNotCertified).toBe(true)
+    expect(JSON.stringify($messages.get())).not.toContain('foreign-f')
+  })
+
   it('keeps the route REST paint continuously visible when the cold resume reaches its own read', async () => {
     const gateway = deferred<void>()
     const routeRead = deferred<SessionMessagesResponse>()

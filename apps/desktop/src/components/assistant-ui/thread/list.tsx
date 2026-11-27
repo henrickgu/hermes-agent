@@ -1224,9 +1224,28 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     cancelRestoreRef.current = cancelRestore
 
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY !== 0) {
+    // Generic input at bottom may produce no native scroll event to re-lock
+    // use-stick-to-bottom. Only a reading position or explicit upward intent
+    // should escape follow; a click, key, or downward wheel alone should not.
+    const cancelRestoreIfAwayFromBottom = () => {
+      if (threadScrollStateFromMetrics(el).kind !== 'bottom') {
         cancelRestore()
+      }
+    }
+
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) {
+        cancelRestore()
+      } else if (event.deltaY > 0) {
+        cancelRestoreIfAwayFromBottom()
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'PageUp') {
+        cancelRestore()
+      } else {
+        cancelRestoreIfAwayFromBottom()
       }
     }
 
@@ -1282,8 +1301,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     el.addEventListener('wheel', onWheel, { passive: true })
     el.addEventListener('scroll', onScroll, { passive: true })
-    el.addEventListener('pointerdown', cancelRestore, { passive: true })
-    el.addEventListener('keydown', cancelRestore)
+    el.addEventListener('pointerdown', cancelRestoreIfAwayFromBottom, { passive: true })
+    el.addEventListener('keydown', onKeyDown)
 
     return () => {
       cancelRestoreRef.current = null
@@ -1292,8 +1311,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       jumpRestoreRef.current = null
       el.removeEventListener('wheel', onWheel)
       el.removeEventListener('scroll', onScroll)
-      el.removeEventListener('pointerdown', cancelRestore)
-      el.removeEventListener('keydown', cancelRestore)
+      el.removeEventListener('pointerdown', cancelRestoreIfAwayFromBottom)
+      el.removeEventListener('keydown', onKeyDown)
       cancelAnimationFrame(rafId)
       releaseSwitching()
       record()

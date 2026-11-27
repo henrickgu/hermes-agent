@@ -45,7 +45,7 @@ import { clearSessionGoal } from '@/store/goals'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { adoptDraftPreviewTabs, prunePreviewTabsForSession } from '@/store/preview'
-import { adoptPrimaryTranscriptPaint, primaryTranscriptPaintFor } from '@/store/primary-transcript-paint'
+import { adoptPrimaryTranscriptPaint, paintPrimaryTranscript, primaryTranscriptPaintFor } from '@/store/primary-transcript-paint'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
@@ -1346,11 +1346,13 @@ export function useSessionActions({
       // view gate that used to hide it is retired (see WARM_TRANSCRIPT_VIEW_GATE), and holding
       // the paint until after `resolveStoredSession` commits an empty frame first — the loader
       // flash on a switch. The refresh below replaces whatever turns out stale.
-      const warmPaint = warmAtEntry && !foregroundIsTarget && listedStored ? warmAtEntry.state.messages : null
-
-      if (warmPaint) {
-        setMessages(warmPaint)
-      }
+      const warmPaint = warmAtEntry && !foregroundIsTarget && listedStored
+        ? paintPrimaryTranscript(
+            storedSessionId,
+            transcriptRestScope(ownerRoute, listedStored, ambientConnectionId),
+            warmAtEntry.state.messages
+          )
+        : null
 
       const storedForProfile = await resolveStoredSession(storedSessionId, ownerRoute)
       const sessionProfile = storedForProfile?.profile
@@ -1368,6 +1370,14 @@ export function useSessionActions({
       rememberResolvedResumeOwner(storedSessionId, ownerRoute, storedForProfile, sessionOwner)
 
       const sessionRestScope = transcriptRestScope(ownerRoute, storedForProfile, ambientConnectionId)
+
+      // A normalized warm portrait may have been painted under the listed
+      // owner's scope. Retire that exact portrait before a slow gateway dial
+      // if metadata resolved another owner; never clear a newer live write.
+      if (warmPaint && $messages.get() === warmPaint && !primaryTranscriptPaintFor(storedSessionId, sessionRestScope)) {
+        setMessages([])
+      }
+
       provisional.paint(sessionRestScope)
       console.error(`[open-latency #7] resolved-profile ${(performance.now() - latencyStart).toFixed(0)}ms`)
 
@@ -1951,7 +1961,7 @@ export function useSessionActions({
       // remounted them from the REST page, the flash a just-viewed chat showed
       // on re-open. Only a transcript that is neither paint may be dropped.
       const paintedForThisRoute = Boolean(primaryTranscriptPaintFor(storedSessionId, sessionRestScope)) ||
-        $messages.get() === provisional.messages || $messages.get() === warmPaint
+        $messages.get() === provisional.messages
 
       if (!resumedSameSelectedSession && $messages.get().length > 0 && !paintedForThisRoute) {
         setMessages([])
