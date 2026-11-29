@@ -27,14 +27,18 @@ describe('transcript tail cache', () => {
       saveTranscriptTail(`quota-${index}`, [msg(`kept-${index}`)], 'default')
     }
 
-    const original = window.localStorage.setItem.bind(window.localStorage)
+    const original = Storage.prototype.setItem
 
-    const quota = vi.spyOn(window.localStorage, 'setItem').mockImplementation((key, value) => {
+    const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
       if (key.includes('cannot-fit')) {
         throw new DOMException('full', 'QuotaExceededError')
       }
 
-      original(key, value)
+      original.call(this, key, value)
     })
 
     try {
